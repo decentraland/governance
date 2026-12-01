@@ -376,6 +376,13 @@ describe('ErrorService.report', () => {
       })
     })
 
+    it('should blank a camelCase secret key', () => {
+      ErrorService.report('Error calling webhook', { webhook: { clientSecret: 'x', webhookSecret: 'y', id: 'w1' } })
+      expect(loggerError).toHaveBeenCalledWith('Error calling webhook', {
+        webhook: { clientSecret: '<redacted>', webhookSecret: '<redacted>', id: 'w1' },
+      })
+    })
+
     // A vesting's token is a symbol, not a secret.
     it('should keep a token symbol', () => {
       ErrorService.report('Error fetching vesting', { vesting: { token: 'MANA' } })

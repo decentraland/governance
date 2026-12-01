@@ -16,6 +16,11 @@ describe('SECRET_KEY_NAME', () => {
   it.each(['token', 'tokenSymbol', 'monkey', 'secretary', 'address'])('should not match %s', (name) => {
     expect(SECRET_KEY_NAME.test(name)).toBe(false)
   })
+
+  // A known over-match, kept on purpose: blanking a flag's value loses nothing secret.
+  it.each(['isSecret', 'hasApiKey', 'showPassword'])('should also match the flag %s', (name) => {
+    expect(SECRET_KEY_NAME.test(name)).toBe(true)
+  })
 })
 
 describe('redactSecrets', () => {
@@ -39,6 +44,16 @@ describe('redactSecrets', () => {
       expect(redactSecrets('connect failed: postgres://governance:hunter2@db.internal:5432/governance')).toBe(
         'connect failed: postgres://<redacted>@db.internal:5432/governance'
       )
+    })
+
+    it('should redact a password that holds "?" or "#"', () => {
+      expect(redactSecrets('connect failed: postgres://user:pa?ss@db:5432/x')).toBe(
+        'connect failed: postgres://<redacted>@db:5432/x'
+      )
+      expect(redactSecrets('connect failed: postgres://user:pa#ss@db/x')).toBe(
+        'connect failed: postgres://<redacted>@db/x'
+      )
+      expect(redactSecrets('redis://:s3?t@h:6379')).toBe('redis://<redacted>@h:6379')
     })
   })
 
