@@ -1,4 +1,22 @@
-import { redactSecrets } from './redactSecrets'
+import { SECRET_KEY_NAME, redactSecrets } from './redactSecrets'
+
+describe('SECRET_KEY_NAME', () => {
+  it.each([
+    'clientSecret',
+    'webhookSecret',
+    'alchemyApiKey',
+    'accessToken',
+    'client_secret',
+    'x-api-key',
+    'Authorization',
+  ])('should match %s', (name) => {
+    expect(SECRET_KEY_NAME.test(name)).toBe(true)
+  })
+
+  it.each(['token', 'tokenSymbol', 'monkey', 'secretary', 'address'])('should not match %s', (name) => {
+    expect(SECRET_KEY_NAME.test(name)).toBe(false)
+  })
+})
 
 describe('redactSecrets', () => {
   describe('when the text contains a The Graph gateway url with an api key in the path', () => {
@@ -49,6 +67,17 @@ describe('redactSecrets', () => {
     })
   })
 
+  describe('when an "@" appears in the query or fragment of a url without credentials', () => {
+    it('should keep the host', () => {
+      expect(redactSecrets('GET https://gov.decentraland.org?email=a@b.com failed')).toBe(
+        'GET https://gov.decentraland.org?email=a@b.com failed'
+      )
+      expect(redactSecrets('GET https://gov.decentraland.org/profile#a@b failed')).toBe(
+        'GET https://gov.decentraland.org/profile#a@b failed'
+      )
+    })
+  })
+
   describe('when a query parameter name only ends in a secret word', () => {
     it('should redact its value', () => {
       expect(redactSecrets('https://api.test/?client_secret=s3&x-api-key=k3&auth=a3&page=2')).toBe(
@@ -61,6 +90,12 @@ describe('redactSecrets', () => {
     it('should redact them and keep a token symbol', () => {
       expect(redactSecrets('{"apiKey":"abc","client_secret":"s","token":"MANA"}')).toBe(
         '{"apiKey":"<redacted>","client_secret":"<redacted>","token":"MANA"}'
+      )
+    })
+
+    it('should redact camelCase secret fields', () => {
+      expect(redactSecrets('{"clientSecret":"s","webhookSecret":"w","alchemyApiKey":"k","tokenSymbol":"MANA"}')).toBe(
+        '{"clientSecret":"<redacted>","webhookSecret":"<redacted>","alchemyApiKey":"<redacted>","tokenSymbol":"MANA"}'
       )
     })
   })
