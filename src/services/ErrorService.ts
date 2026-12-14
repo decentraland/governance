@@ -10,6 +10,46 @@ const FILTERED_ERRORS = ['FETCH_ERROR', 'ACTION_REJECTED']
 // Per process, and the only limit in effect: rollbar's server build drops any `maxItems` setting.
 const ITEMS_PER_MINUTE = 10
 
+// reportOncePerWindow sends a message to Rollbar this often at most, per process.
+export const REPORT_WINDOW_MS = 60 * 60 * 1000
+// Messages are code constants, so there are only a few. The cap is for a caller that builds one from data.
+const MAX_THROTTLED_MESSAGES = 200
+
+// Per process: when each message last went to Rollbar, and how many reports of it were only logged since.
+const throttledReports = new Map<string, { sentAt: number; skipped: number }>()
+
+// Reports held back because the map was full, which no entry can count. The next report that is sent says so.
+let untrackedReports = 0
+
+// For tests, which report the same message many times in one process.
+export function resetThrottledReports() {
+  throttledReports.clear()
+  untrackedReports = 0
+}
+
+// Whether a report made now goes to Rollbar, and how many were held back since the last one that did.
+function takeThrottledSlot(message: string, now: number): { send: boolean; skipped: number } {
+  const previous = throttledReports.get(message)
+  if (previous && now - previous.sentAt < REPORT_WINDOW_MS) {
+    previous.skipped += 1
+    return { send: false, skipped: previous.skipped }
+  }
+  if (!previous && throttledReports.size >= MAX_THROTTLED_MESSAGES) {
+    for (const [key, { sentAt }] of throttledReports) {
+      if (now - sentAt >= REPORT_WINDOW_MS) {
+        throttledReports.delete(key)
+      }
+    }
+    // Still full of messages inside their window: send none of the new ones rather than grow without bound.
+    if (throttledReports.size >= MAX_THROTTLED_MESSAGES) {
+      untrackedReports += 1
+      return { send: false, skipped: 0 }
+    }
+  }
+  throttledReports.set(message, { sentAt: now, skipped: 0 })
+  return { send: true, skipped: previous?.skipped ?? 0 }
+}
+
 // How deep serialization goes, through causes and nested extra info alike: enough for an error wrapped a few
 // times over. One budget for both is what also stops anything cyclic, even an error nested in its own cause.
 const MAX_DEPTH = 5
@@ -293,6 +333,33 @@ export class ErrorService {
 
   // Reports are made from inside callers' catch blocks, so reporting must never throw itself.
   public static report(errorOrMessage: string | Error, extraInfo?: Record<string, unknown>) {
+    this.handle(errorOrMessage, extraInfo, true)
+  }
+
+  /**
+   * For failures of a third party on a request path, where an outage fails every request: the message goes to
+   * Rollbar at most once per REPORT_WINDOW_MS per process, and every report is logged. The one that is sent says
+   * how many were only logged since the previous one, so a single item still shows how widespread the failure is.
+   */
+  public static reportOncePerWindow(message: string, extraInfo?: Record<string, unknown>) {
+    let slot = { send: true, skipped: 0 }
+    try {
+      slot = takeThrottledSlot(String(message), Date.now())
+    } catch {
+      // Reporting must never throw; when in doubt, report.
+    }
+    let sentExtraInfo = extraInfo
+    if (slot.send && slot.skipped > 0) {
+      sentExtraInfo = { ...sentExtraInfo, skippedSinceLastReport: slot.skipped }
+    }
+    if (slot.send && untrackedReports > 0) {
+      sentExtraInfo = { ...sentExtraInfo, untrackedReportsSkipped: untrackedReports }
+      untrackedReports = 0
+    }
+    this.handle(message, sentExtraInfo, slot.send)
+  }
+
+  private static handle(errorOrMessage: string | Error, extraInfo: Record<string, unknown> | undefined, send: boolean) {
     let message = 'Unserializable error report'
     let serializedExtraInfo: Record<string, unknown> | undefined
     try {
@@ -301,7 +368,7 @@ export class ErrorService {
     } catch (error) {
       serializedExtraInfo = { unserializable: `${error}` }
     }
-    if (isProdEnv()) {
+    if (send && isProdEnv()) {
       try {
         this.sendToRollbar(message, findError(errorOrMessage, extraInfo), serializedExtraInfo)
       } catch (error) {

@@ -46,10 +46,36 @@ describe('inBatches', () => {
       expect(result).toEqual([1, 2])
     })
 
-    it('should report the failure', async () => {
-      await inBatches(fetchFunction, {}, 2)
-      expect(ErrorClient.report).toHaveBeenCalled()
+    it('should report the failure with the error itself, under the name of the function it was running', async () => {
+      const fetchDelegates = (...args: unknown[]) => fetchFunction(...args)
+      await inBatches(fetchDelegates, {}, 2)
+      expect(ErrorClient.report).toHaveBeenCalledWith('Error while executing fetchDelegates in batches', {
+        error: new Error('gateway 500'),
+      })
     })
+
+    it('should still report a function without a name', async () => {
+      await inBatches((...args: unknown[]) => fetchFunction(...args), {}, 2)
+      expect(ErrorClient.report).toHaveBeenCalledWith('Error while executing a query in batches', expect.anything())
+    })
+  })
+})
+
+describe('inBatches, when the results run past the skip limit', () => {
+  afterEach(() => {
+    jest.clearAllMocks()
+  })
+
+  it('should report it under its own message, apart from a failing query', async () => {
+    const fetchVotes = jest.fn(async (_params: unknown, _skip: number, batchSize: number) => Array(batchSize).fill(1))
+    const result = await inBatches(fetchVotes, {}, 3000)
+    expect(result).toHaveLength(6000)
+    expect(ErrorClient.report).toHaveBeenCalledWith(
+      'Results of mockConstructor in batches were cut at the skip limit',
+      {
+        error: expect.objectContaining({ message: 'mockConstructor has exceeded skip limit' }),
+      }
+    )
   })
 })
 

@@ -65,11 +65,18 @@ export async function queryGraphql<T>(url: string, body: unknown, timeoutMs = DE
   }
 }
 
+// Thrown by inBatches itself, and reported under its own message: it means the results are cut short, which is a
+// different problem from the query failing, and should not wait behind that one's hourly report.
+class SkipLimitExceededError extends Error {
+  name = 'SkipLimitExceededError'
+}
+
 export async function inBatches<T, K>(
   fetchFunction: (params: T, skip: number, batchSize: number) => Promise<K[]>,
   params: T,
   batchSize = 1000
 ) {
+  const name = fetchFunction.name || 'a query'
   let allResults: K[] = []
   let hasNext = true
   let skip = 0
@@ -82,7 +89,7 @@ export async function inBatches<T, K>(
       } else {
         skip = allResults.length
         if (skip > SUBGRAPH_SKIP_LIMIT) {
-          throw new Error(`${fetchFunction.name} has exceeded skip limit`)
+          throw new SkipLimitExceededError(`${name} has exceeded skip limit`)
         }
       }
     }
@@ -90,9 +97,11 @@ export async function inBatches<T, K>(
   } catch (error) {
     // Report the failure (so an upstream outage is visible, not silent) and return
     // whatever was collected so far instead of discarding partial results.
-    ErrorClient.report(`Error while executing ${fetchFunction.name} in batches: `, {
-      error: redactSecrets(`${error}`),
-    })
+    const message =
+      error instanceof SkipLimitExceededError
+        ? `Results of ${name} in batches were cut at the skip limit`
+        : `Error while executing ${name} in batches`
+    ErrorClient.report(message, { error })
     return allResults
   }
 }

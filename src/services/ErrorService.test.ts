@@ -4,9 +4,11 @@ import logger from '../utils/logger'
 
 import {
   ErrorService,
+  REPORT_WINDOW_MS,
   getFingerprint,
   getRollbarConfig,
   redactPayload,
+  resetThrottledReports,
   serializeError,
   shouldIgnoreItem,
   toReportableError,
@@ -451,6 +453,120 @@ describe('ErrorService.report', () => {
       expect(rollbarError).toHaveBeenCalledWith('Could not find any budgets', {
         extraInfo: { category: 'Budget' },
       })
+    })
+  })
+})
+
+describe('ErrorService.reportOncePerWindow', () => {
+  const START = new Date('2026-12-14T10:00:00Z').getTime()
+  let rollbarError: jest.SpyInstance
+  let loggerError: jest.SpyInstance
+  let now: jest.SpyInstance
+
+  beforeEach(() => {
+    resetClient()
+    resetThrottledReports()
+    rollbarError = jest.spyOn(Rollbar.prototype, 'error').mockImplementation(() => ({ uuid: 'uuid' }))
+    loggerError = jest.spyOn(logger, 'error').mockImplementation(() => undefined)
+    now = jest.spyOn(Date, 'now').mockReturnValue(START)
+  })
+
+  afterEach(() => {
+    jest.restoreAllMocks()
+  })
+
+  describe('when a message is reported for the first time', () => {
+    beforeEach(() => {
+      ErrorService.reportOncePerWindow('Error fetching votes', { space: 'snapshot.dcl.eth' })
+    })
+
+    it('should send it as report() would', () => {
+      expect(rollbarError).toHaveBeenCalledWith('Error fetching votes', { extraInfo: { space: 'snapshot.dcl.eth' } })
+    })
+  })
+
+  describe('when the same message is reported again within the window', () => {
+    beforeEach(() => {
+      ErrorService.reportOncePerWindow('Error fetching votes', { error: new Error('first') })
+      now.mockReturnValue(START + REPORT_WINDOW_MS - 1)
+      ErrorService.reportOncePerWindow('Error fetching votes', { error: new Error('second') })
+    })
+
+    it('should not send it again', () => {
+      expect(rollbarError).toHaveBeenCalledTimes(1)
+    })
+
+    it('should still log it, serialized', () => {
+      expect(loggerError).toHaveBeenLastCalledWith('Error fetching votes', {
+        error: expect.objectContaining({ message: 'second' }),
+      })
+    })
+  })
+
+  describe('when the same message is reported once the window has passed', () => {
+    beforeEach(() => {
+      ErrorService.reportOncePerWindow('Error fetching votes')
+      ErrorService.reportOncePerWindow('Error fetching votes')
+      ErrorService.reportOncePerWindow('Error fetching votes')
+      now.mockReturnValue(START + REPORT_WINDOW_MS)
+      ErrorService.reportOncePerWindow('Error fetching votes', { space: 'snapshot.dcl.eth' })
+    })
+
+    it('should send it again, with how many were only logged in between', () => {
+      expect(rollbarError).toHaveBeenCalledTimes(2)
+      expect(rollbarError).toHaveBeenLastCalledWith('Error fetching votes', {
+        extraInfo: { space: 'snapshot.dcl.eth', skippedSinceLastReport: 2 },
+      })
+    })
+
+    it('should start a new window', () => {
+      ErrorService.reportOncePerWindow('Error fetching votes')
+      expect(rollbarError).toHaveBeenCalledTimes(2)
+    })
+  })
+
+  describe('when a different message is reported within the window', () => {
+    beforeEach(() => {
+      ErrorService.reportOncePerWindow('Error fetching votes')
+      ErrorService.reportOncePerWindow('Failed to fetch transparency data')
+    })
+
+    it('should send both', () => {
+      expect(rollbarError).toHaveBeenCalledTimes(2)
+    })
+  })
+
+  describe('when more distinct messages are reported than it keeps track of', () => {
+    beforeEach(() => {
+      for (let index = 0; index < 250; index++) {
+        ErrorService.reportOncePerWindow(`Message ${index}`)
+      }
+    })
+
+    it('should stop sending new ones until a window has passed', () => {
+      expect(rollbarError).toHaveBeenCalledTimes(200)
+      now.mockReturnValue(START + REPORT_WINDOW_MS)
+      ErrorService.reportOncePerWindow('Message 249')
+      expect(rollbarError).toHaveBeenCalledTimes(201)
+    })
+
+    it('should say how many it held back without tracking them, in the next one it sends', () => {
+      now.mockReturnValue(START + REPORT_WINDOW_MS)
+      ErrorService.reportOncePerWindow('Message 249')
+      expect(rollbarError).toHaveBeenLastCalledWith('Message 249', { extraInfo: { untrackedReportsSkipped: 50 } })
+      ErrorService.reportOncePerWindow('Message 248')
+      expect(rollbarError).toHaveBeenLastCalledWith('Message 248', { extraInfo: undefined })
+    })
+  })
+
+  describe('when report() is used for the same message', () => {
+    beforeEach(() => {
+      ErrorService.reportOncePerWindow('Error fetching votes')
+      ErrorService.report('Error fetching votes')
+    })
+
+    it('should not be throttled', () => {
+      expect(rollbarError).toHaveBeenCalledTimes(2)
     })
   })
 })
