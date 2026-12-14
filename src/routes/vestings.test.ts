@@ -89,6 +89,41 @@ describe('the vesting routes', () => {
     })
   })
 
+  describe('GET /api/all-vestings', () => {
+    let response: supertest.Response
+
+    describe('when the vestings load', () => {
+      beforeEach(async () => {
+        jest.spyOn(VestingService, 'getAllVestings').mockResolvedValue([{ address: ADDRESS }] as never)
+        response = await supertest(app).get('/api/all-vestings')
+      })
+
+      it('should respond with them', () => {
+        expect(response.status).toBe(200)
+        expect(response.body).toEqual({ ok: true, data: [{ address: ADDRESS }] })
+      })
+    })
+
+    // An empty 200 here would read as "the DAO has no vestings".
+    describe('when the vestings cannot be loaded', () => {
+      beforeEach(async () => {
+        jest
+          .spyOn(VestingService, 'getAllVestings')
+          .mockRejectedValue(new Error('Unable to load vestings from the subgraph'))
+        response = await supertest(app).get('/api/all-vestings')
+      })
+
+      it('should respond with a 500', () => {
+        expect(response.status).toBe(500)
+      })
+
+      it('should say so rather than send a list', () => {
+        expect(response.body).toMatchObject({ ok: false, error: 'Unable to load vestings from the subgraph' })
+        expect(response.body.data).toBeUndefined()
+      })
+    })
+  })
+
   describe('GET /api/vesting/:address', () => {
     let getVestingWithLogs: jest.SpyInstance
     let response: supertest.Response

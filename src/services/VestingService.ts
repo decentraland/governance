@@ -13,12 +13,53 @@ import { SubgraphVesting } from '../clients/VestingSubgraphTypes'
 import { VestingsSubgraph } from '../clients/VestingsSubgraph'
 import { VestingStatus } from '../entities/Grant/types'
 import { ContractVersion, TopicsByVersion, normalizeVestingAddress } from '../utils/contracts/vesting'
+import Time from '../utils/date/Time'
 import { ErrorCategory } from '../utils/errorCategories'
+import logger from '../utils/logger'
 
 import CacheService, { TTL_1_HS } from './CacheService'
-import { ErrorService } from './ErrorService'
+import { ErrorService, serializeError } from './ErrorService'
 
 export const MAX_CONCURRENT_VESTING_FALLBACKS = 5
+
+const ALL_VESTINGS_CACHE_KEY = 'vesting-subgraph-data'
+// After the list of all vestings fails to load, the subgraph is not asked for it again for this long. Requests
+// in between get the previous list, or the same failure when there is none.
+export const ALL_VESTINGS_RETRY_AFTER = Time.Minute
+// The lists are read on request paths, so a subgraph outage fails every request: it is reported this often at
+// most, per process, and logged the rest of the time.
+export const SUBGRAPH_LIST_FAILURE_REPORT_INTERVAL = Time.Hour
+
+// Per process. The last list of all vestings that loaded outlives its cache entry, to be served while the
+// subgraph is failing: a list that is some hours old is close to the truth, and an empty one is not.
+let lastAllVestings: { vestings: VestingWithLogs[]; fetchedAt: number } | undefined
+let allVestingsFailure: { error: Error; at: number } | undefined
+let listFailureReportedAt: number | undefined
+
+// For tests, which fail the subgraph many times in one process.
+export function resetVestingSubgraphState() {
+  lastAllVestings = undefined
+  allVestingsFailure = undefined
+  listFailureReportedAt = undefined
+  CacheService.remove(ALL_VESTINGS_CACHE_KEY)
+}
+
+function reportSubgraphListFailure(error: unknown, context: Record<string, unknown>) {
+  const now = Date.now()
+  if (listFailureReportedAt === undefined || now - listFailureReportedAt >= SUBGRAPH_LIST_FAILURE_REPORT_INTERVAL) {
+    listFailureReportedAt = now
+    ErrorService.report('Unable to fetch vestings list from the subgraph', {
+      ...context,
+      error,
+      category: ErrorCategory.Vesting,
+    })
+  } else {
+    logger.warn('Unable to fetch vestings list from the subgraph', {
+      ...context,
+      error: error instanceof Error ? serializeError(error) : `${error}`,
+    })
+  }
+}
 
 // `linear` does not tell the versions apart: a V2 contract can be linear too
 function isV1Vesting(vestingData: SubgraphVesting) {
@@ -57,34 +98,70 @@ function getReleased(vestingData: SubgraphVesting) {
 }
 
 export class VestingService {
+  /**
+   * Every vesting the subgraph indexes. When the subgraph fails, the failure is reported and the last list that
+   * loaded is returned instead; with no earlier list (the process started during the outage) it throws. It never
+   * answers a failure with an empty list, which callers could not tell from "there are no vestings".
+   */
   static async getAllVestings(): Promise<VestingWithLogs[]> {
-    const cacheKey = `vesting-subgraph-data`
-
-    const cachedData = CacheService.get<VestingWithLogs[]>(cacheKey)
+    const cachedData = CacheService.get<VestingWithLogs[]>(ALL_VESTINGS_CACHE_KEY)
     if (cachedData) {
       return cachedData
     }
-    const vestingsData = await VestingsSubgraph.get().getVestings()
-    const sortedVestings = vestingsData
-      .map((data) => this.parseSubgraphVesting(data))
-      .sort((a, b) => this.sortVestingsByDate(a, b))
-    CacheService.set(cacheKey, sortedVestings, TTL_1_HS)
-    return sortedVestings
+    if (allVestingsFailure && Date.now() - allVestingsFailure.at < ALL_VESTINGS_RETRY_AFTER) {
+      throw allVestingsFailure.error
+    }
+
+    try {
+      const vestingsData = await VestingsSubgraph.get().getVestings()
+      const sortedVestings = vestingsData
+        .map((data) => this.parseSubgraphVesting(data))
+        .sort((a, b) => this.sortVestingsByDate(a, b))
+      CacheService.set(ALL_VESTINGS_CACHE_KEY, sortedVestings, TTL_1_HS)
+      lastAllVestings = { vestings: sortedVestings, fetchedAt: Date.now() }
+      allVestingsFailure = undefined
+      return sortedVestings
+    } catch (error) {
+      const now = Date.now()
+      reportSubgraphListFailure(error, {
+        servedStaleList: !!lastAllVestings,
+        staleForMinutes: lastAllVestings && Math.round((now - lastAllVestings.fetchedAt) / Time.Minute),
+      })
+      if (lastAllVestings) {
+        CacheService.set(ALL_VESTINGS_CACHE_KEY, lastAllVestings.vestings, ALL_VESTINGS_RETRY_AFTER / Time.Second)
+        return lastAllVestings.vestings
+      }
+      allVestingsFailure = { error: new Error('Unable to load vestings from the subgraph', { cause: error }), at: now }
+      throw allVestingsFailure.error
+    }
   }
 
+  /**
+   * The vestings at the given addresses, from the subgraph where it indexes them and from the contracts otherwise.
+   * A failing subgraph is reported and every address is then read from its contract, so the result stays complete.
+   */
   static async getVestings(addresses: string[]): Promise<VestingWithLogs[]> {
     if (!addresses?.length) return []
 
     const input = [...new Set(addresses.map(normalizeVestingAddress))]
 
-    const sg = await VestingsSubgraph.get().getVestings(input)
+    let sg: SubgraphVesting[] = []
+    try {
+      sg = await VestingsSubgraph.get().getVestings(input)
+    } catch (error) {
+      reportSubgraphListFailure(error, { addresses: input.length })
+    }
     const sgById = new Map(sg.map((v) => [v.id.toLowerCase(), v]))
     const missing = input.filter((a) => !sgById.has(a))
 
+    // Straight to the contract: the subgraph has just answered, or failed, for these addresses. Asking it again
+    // one by one would repeat the same query, and during an outage report once per address.
     const fallback: Array<VestingWithLogs | null> = []
     for (let index = 0; index < missing.length; index += MAX_CONCURRENT_VESTING_FALLBACKS) {
       const batch = missing.slice(index, index + MAX_CONCURRENT_VESTING_FALLBACKS)
-      const results = await Promise.all(batch.map((address) => this.getVestingWithLogs(address).catch(() => null)))
+      const results = await Promise.all(
+        batch.map((address) => getVestingWithLogsFromAlchemy(address).catch(() => null))
+      )
       fallback.push(...results)
     }
     const okFallback = fallback.filter((x): x is VestingWithLogs => x !== null)
