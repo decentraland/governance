@@ -61,6 +61,24 @@ describe('inBatches', () => {
   })
 })
 
+describe('inBatches, when the results run past the skip limit', () => {
+  afterEach(() => {
+    jest.clearAllMocks()
+  })
+
+  it('should report it under its own message, apart from a failing query', async () => {
+    const fetchVotes = jest.fn(async (_params: unknown, _skip: number, batchSize: number) => Array(batchSize).fill(1))
+    const result = await inBatches(fetchVotes, {}, 3000)
+    expect(result).toHaveLength(6000)
+    expect(ErrorClient.report).toHaveBeenCalledWith(
+      'Results of mockConstructor in batches were cut at the skip limit',
+      {
+        error: expect.objectContaining({ message: 'mockConstructor has exceeded skip limit' }),
+      }
+    )
+  })
+})
+
 describe('queryGraphql', () => {
   afterEach(() => {
     jest.restoreAllMocks()

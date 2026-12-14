@@ -549,6 +549,14 @@ describe('ErrorService.reportOncePerWindow', () => {
       ErrorService.reportOncePerWindow('Message 249')
       expect(rollbarError).toHaveBeenCalledTimes(201)
     })
+
+    it('should say how many it held back without tracking them, in the next one it sends', () => {
+      now.mockReturnValue(START + REPORT_WINDOW_MS)
+      ErrorService.reportOncePerWindow('Message 249')
+      expect(rollbarError).toHaveBeenLastCalledWith('Message 249', { extraInfo: { untrackedReportsSkipped: 50 } })
+      ErrorService.reportOncePerWindow('Message 248')
+      expect(rollbarError).toHaveBeenLastCalledWith('Message 248', { extraInfo: undefined })
+    })
   })
 
   describe('when report() is used for the same message', () => {

@@ -18,9 +18,13 @@ const MAX_THROTTLED_MESSAGES = 200
 // Per process: when each message last went to Rollbar, and how many reports of it were only logged since.
 const throttledReports = new Map<string, { sentAt: number; skipped: number }>()
 
+// Reports held back because the map was full, which no entry can count. The next report that is sent says so.
+let untrackedReports = 0
+
 // For tests, which report the same message many times in one process.
 export function resetThrottledReports() {
   throttledReports.clear()
+  untrackedReports = 0
 }
 
 // Whether a report made now goes to Rollbar, and how many were held back since the last one that did.
@@ -38,6 +42,7 @@ function takeThrottledSlot(message: string, now: number): { send: boolean; skipp
     }
     // Still full of messages inside their window: send none of the new ones rather than grow without bound.
     if (throttledReports.size >= MAX_THROTTLED_MESSAGES) {
+      untrackedReports += 1
       return { send: false, skipped: 0 }
     }
   }
@@ -343,11 +348,15 @@ export class ErrorService {
     } catch {
       // Reporting must never throw; when in doubt, report.
     }
-    this.handle(
-      message,
-      slot.send && slot.skipped > 0 ? { ...extraInfo, skippedSinceLastReport: slot.skipped } : extraInfo,
-      slot.send
-    )
+    let sentExtraInfo = extraInfo
+    if (slot.send && slot.skipped > 0) {
+      sentExtraInfo = { ...sentExtraInfo, skippedSinceLastReport: slot.skipped }
+    }
+    if (slot.send && untrackedReports > 0) {
+      sentExtraInfo = { ...sentExtraInfo, untrackedReportsSkipped: untrackedReports }
+      untrackedReports = 0
+    }
+    this.handle(message, sentExtraInfo, slot.send)
   }
 
   private static handle(errorOrMessage: string | Error, extraInfo: Record<string, unknown> | undefined, send: boolean) {
