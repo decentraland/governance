@@ -10,6 +10,20 @@ export const SECRET_KEY_NAME = new RegExp(String.raw`^${SECRET_NAME}$`, 'i')
 
 const SECRET_JSON_FIELD = new RegExp(String.raw`("${SECRET_NAME}"\s*:\s*")[^"]*`, 'gi')
 
+// Names whose value says who a person is or how to reach them. Like secret names, any prefix is allowed, so
+// userEmail, contact_email and to_recipients match. Wallet addresses are not here: they are public, on-chain
+// identifiers, and most reports need one to be of any use.
+const PERSONAL_NAMES = String.raw`e[_-]?mails?|e[_-]?mail[_-]?address(?:es)?|recipients?|phone(?:[_-]?numbers?)?`
+
+/** An object key whose value is personal data whatever it looks like. */
+export const PERSONAL_KEY_NAME = new RegExp(String.raw`^[\w.-]*?(?:${PERSONAL_NAMES})$`, 'i')
+
+// Anything shaped like an email address, wherever it sits in a text. The last label must be letters, so a
+// version like package@1.2.3 is not one. A URL's credentials are gone by the time this runs.
+const EMAIL_ADDRESS = /[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}/g
+
+const REDACTED_EMAIL = '<redacted email>'
+
 /**
  * Strips API keys embedded in URLs so they do not leak into logs or error reports. Errors from ethers and fetch
  * quote the URL they called in their message. Covered: The Graph gateway's key segment, keyed RPC paths
@@ -17,6 +31,10 @@ const SECRET_JSON_FIELD = new RegExp(String.raw`("${SECRET_NAME}"\s*:\s*")[^"]*`
  * credentials in the URL (a user:password pair, whose password may hold "?" or "#", or a bare token before the
  * path, query or fragment, so ?email=a@b.com keeps its host), query params whose name ends in key, token,
  * secret, auth or password, and secret fields in quoted JSON.
+ *
+ * Email addresses are blanked too. They are not secrets, but this runs over everything that is reported or
+ * logged as an error, and that is where a person's address must not end up: third parties quote back the email
+ * they were sent (a newsletter provider's "invalid email …"), and a caller may pass one along without noticing.
  */
 export function redactSecrets(text: string): string {
   return text
@@ -28,4 +46,5 @@ export function redactSecrets(text: string): string {
     .replace(/(\/\/)(?:[^/?#\s@:]*:[^/\s@]*|[^/?#\s@]+)@/g, '$1<redacted>@')
     .replace(/([?&][\w.-]*?(?:key|token|secret|auth|password)=)[^&\s"']+/gi, '$1<redacted>')
     .replace(SECRET_JSON_FIELD, '$1<redacted>')
+    .replace(EMAIL_ADDRESS, REDACTED_EMAIL)
 }

@@ -148,7 +148,9 @@ function reportPendingProposalsWithoutVotingResults(
         )
       ) {
         ErrorService.report('Could not find voting results for pending proposal', {
-          proposal: pendingProposal,
+          proposalId: pendingProposal.id,
+          snapshotId: pendingProposal.snapshot_id,
+          type: pendingProposal.type,
           category: ErrorCategory.Job,
         })
       }

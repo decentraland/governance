@@ -17,6 +17,9 @@ import {
 // rollbar's own transport, stubbed below so nothing leaves the test.
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const RollbarTransport = require('rollbar/src/server/transport')
+// rollbar keeps one rate limiter for every client, so the tests that really send share its per-minute count.
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const RollbarCore = require('rollbar/src/rollbar')
 
 // Reports only go to Rollbar in production with a token.
 jest.mock('../constants', () => ({
@@ -392,6 +395,55 @@ describe('ErrorService.report', () => {
     })
   })
 
+  describe('when the extra info holds personal data', () => {
+    const WALLET = '0x7a3abf8897f31b56f09c6f69d074a393a905c1ac'
+
+    it('should blank what sits under a key that names it, whatever its shape', () => {
+      ErrorService.report('Error subscribing to newsletter', {
+        email: 'jane@example.com',
+        contactEmail: 'not even an address',
+        recipients: [WALLET, '0x2222222222222222222222222222222222222222'],
+        notification: { recipient: WALLET, phone_number: 34600000000, type: 'governance_new_comment' },
+      })
+      expect(loggerError).toHaveBeenCalledWith('Error subscribing to newsletter', {
+        email: '<redacted>',
+        contactEmail: '<redacted>',
+        recipients: '<redacted>',
+        notification: { recipient: '<redacted>', phone_number: '<redacted>', type: 'governance_new_comment' },
+      })
+    })
+
+    it('should blank an email address inside any text, like an error a third party sends back', () => {
+      ErrorService.report('Error subscribing to newsletter', {
+        error: '[{"message":"jane@example.com is already subscribed"}]',
+        cause: new Error('Invalid email jane@example.com'),
+      })
+      expect(loggerError).toHaveBeenCalledWith('Error subscribing to newsletter', {
+        error: '[{"message":"<redacted email> is already subscribed"}]',
+        cause: expect.objectContaining({ message: 'Invalid email <redacted email>' }),
+      })
+    })
+
+    it('should blank an email address in the reported message itself', () => {
+      ErrorService.report('Could not notify jane@example.com')
+      expect(rollbarError).toHaveBeenCalledWith('Could not notify <redacted email>', { extraInfo: undefined })
+    })
+
+    it('should send the same redacted copy to Rollbar', () => {
+      ErrorService.report('Error subscribing to newsletter', { email: 'jane@example.com', status: 400 })
+      expect(rollbarError).toHaveBeenCalledWith('Error subscribing to newsletter', {
+        extraInfo: { email: '<redacted>', status: 400 },
+      })
+    })
+
+    // Wallets are public and are what most reports are debugged with.
+    it('should keep a wallet address, a count and an id', () => {
+      const extraInfo = { address: WALLET, addresses: [WALLET], recipientsCount: 2, proposalId: 'p-1', userId: '42' }
+      ErrorService.report('Error sending push notification', extraInfo)
+      expect(loggerError).toHaveBeenCalledWith('Error sending push notification', extraInfo)
+    })
+  })
+
   describe('when its input cannot even be read', () => {
     beforeEach(() => {
       jest.spyOn(console, 'error').mockImplementation(() => undefined)
@@ -584,6 +636,7 @@ describe('the Rollbar client', () => {
   beforeEach(() => {
     resetClient()
     payloads = []
+    RollbarCore.rateLimiter.perMinCounter = 0
     jest.spyOn(logger, 'error').mockImplementation(() => undefined)
     jest.spyOn(RollbarTransport.prototype, 'post').mockImplementation((...args: unknown[]) => {
       const [, , payload, callback] = args as [unknown, unknown, Payload, (err: unknown, resp: unknown) => void]
@@ -673,6 +726,21 @@ describe('the Rollbar client', () => {
   })
 
   // rollbar's own handlers send these without going through report().
+  describe('when an error that reaches rollbar directly quotes an email address', () => {
+    it('should keep the address out of what it sends', async () => {
+      // Put together here, because rollbar also sends the source line of each stack frame: this one.
+      const email = ['jane', 'example.com'].join('@')
+      const client = new Rollbar(getRollbarConfig('test-token'))
+      client.error(new Error(`Beehiiv rejected ${email}`), { email })
+      const [payload] = await sent()
+      const text = JSON.stringify(payload)
+      expect(text).not.toContain(email)
+      expect(text).toContain('Beehiiv rejected <redacted email>')
+      // rollbar copies the custom data to the top of the payload as well.
+      expect(payload.data.email).toBe('<redacted>')
+    })
+  })
+
   describe('when an error reaches rollbar directly, as an uncaught one does', () => {
     it('should keep the key out of what it sends', async () => {
       ErrorService.report('Unable to update project status')

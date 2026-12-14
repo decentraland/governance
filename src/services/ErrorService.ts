@@ -3,7 +3,7 @@ import Rollbar from 'rollbar'
 
 import { isProdEnv } from '../utils/governanceEnvs'
 import logger from '../utils/logger'
-import { SECRET_KEY_NAME, redactSecrets } from '../utils/redactSecrets'
+import { PERSONAL_KEY_NAME, SECRET_KEY_NAME, redactSecrets } from '../utils/redactSecrets'
 
 const FILTERED_ERRORS = ['FETCH_ERROR', 'ACTION_REJECTED']
 
@@ -87,8 +87,9 @@ function messageOf(value: unknown): string {
 }
 
 /**
- * Makes a value safe to send and to log: Errors serialized, strings redacted, values under secret-looking keys
- * (authorization, api_key…) blanked, bigints (common in ethers values) turned into strings, objects with a
+ * Makes a value safe to send and to log: Errors serialized, strings redacted (keys, and email addresses), values
+ * under secret-looking keys (authorization, api_key…) or personal ones (email, recipients, phone…) blanked, so a
+ * new call site cannot leak them by passing along more than it should, bigints (common in ethers values) turned into strings, objects with a
  * `toJSON` (dates, URLs, buffers) taken in their JSON form, and anything past `maxDepth` cut, so the JSON logger
  * can never throw on it.
  */
@@ -120,13 +121,16 @@ function serializeValue(value: unknown, depth = 0, maxDepth = MAX_DEPTH): unknow
     }
   }
   return Object.fromEntries(
-    Object.entries(value).map(([key, item]) => [
-      key,
-      SECRET_KEY_NAME.test(key) && item !== undefined && item !== null
-        ? '<redacted>'
-        : serializeValue(item, depth + 1, maxDepth),
-    ])
+    Object.entries(value).map(([key, item]) => [key, serializeField(key, item, depth + 1, maxDepth)])
   )
+}
+
+// A value in the light of the key it sits under: blanked when the key names a secret or personal data.
+function serializeField(key: string, value: unknown, depth = 0, maxDepth = MAX_DEPTH): unknown {
+  if ((SECRET_KEY_NAME.test(key) || PERSONAL_KEY_NAME.test(key)) && value !== undefined && value !== null) {
+    return '<redacted>'
+  }
+  return serializeValue(value, depth, maxDepth)
 }
 
 /**
@@ -185,7 +189,7 @@ function serializeExtraInfo(errorOrMessage: unknown, extraInfo?: Record<string, 
   if (entries.length === 0) {
     return extraInfo
   }
-  return Object.fromEntries(entries.map(([key, value]) => [key, serializeValue(value)]))
+  return Object.fromEntries(entries.map(([key, value]) => [key, serializeField(key, value)]))
 }
 
 // Some callers hand over a caught error where a message is expected, despite the type.
@@ -265,7 +269,7 @@ export function redactPayload(payload: Rollbar.Dictionary) {
     const custom = payload.custom as Record<string, unknown> | undefined
     for (const key of Object.keys(custom || {})) {
       if (key in payload) {
-        payload[key] = serializeValue(payload[key], 0, MAX_PAYLOAD_DEPTH)
+        payload[key] = serializeField(key, payload[key], 0, MAX_PAYLOAD_DEPTH)
       }
     }
     if (custom) {
