@@ -151,6 +151,8 @@ function reportPendingProposalsWithoutVotingResults(
           proposalId: pendingProposal.id,
           snapshotId: pendingProposal.snapshot_id,
           type: pendingProposal.type,
+          status: pendingProposal.status,
+          finish_at: pendingProposal.finish_at,
           category: ErrorCategory.Job,
         })
       }

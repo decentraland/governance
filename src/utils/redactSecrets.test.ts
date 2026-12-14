@@ -175,6 +175,28 @@ describe('redactSecrets', () => {
     })
   })
 
+  describe('when the "@" of an email address is URL-encoded', () => {
+    it('should blank it too', () => {
+      expect(redactSecrets('GET /subscribe?email=jane%40example.com failed')).toBe(
+        'GET /subscribe?email=<redacted email> failed'
+      )
+    })
+  })
+
+  // The pattern has to stay linear: this text reaches it from a public endpoint, and from errors quoting calldata.
+  describe.each([
+    ['a long run of hex, like calldata', `0x${'ab12'.repeat(50_000)}`],
+    ['a long run of letters ending in an "@"', `${'a'.repeat(200_000)}@`],
+    ['a long run of labels after an "@"', `a@${'a-'.repeat(100_000)}`],
+    ['many short words with an "@" each', 'a@b '.repeat(50_000)],
+  ])('when the text is %s', (_name, text) => {
+    it('should be done in well under a second', () => {
+      const start = Date.now()
+      redactSecrets(text)
+      expect(Date.now() - start).toBeLessThan(500)
+    })
+  })
+
   describe('when the text holds an "@" that is not an email address', () => {
     it('should keep a package version', () => {
       expect(redactSecrets('at node_modules/rollbar@2.26.2/src/server/rollbar.js')).toBe(

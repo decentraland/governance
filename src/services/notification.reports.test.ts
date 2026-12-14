@@ -1,3 +1,4 @@
+import ProposalModel from '../entities/Proposal/model'
 import { ProposalAttributes } from '../entities/Proposal/types'
 import { ProposalCommentedEvent } from '../shared/types/events'
 import { DclNotification } from '../shared/types/notifications'
@@ -151,6 +152,37 @@ describe('NotificationService error reports', () => {
     })
   })
 
+  describe.each([
+    ['tender passed', () => NotificationService.tenderPassed(PROPOSAL, ['not an address'])],
+    ['voting ended notification to voters', () => NotificationService.votingEndedVoters(PROPOSAL, ['not an address'])],
+    ['voting ended notification to authors', () => NotificationService.authoredProposalFinished(PROPOSAL, ['no'])],
+    [
+      'cliff ended notification to proposal contributors',
+      () =>
+        NotificationService.cliffEnded([
+          { ...PROPOSAL, vesting_addresses: [] },
+          { ...PROPOSAL, id: 'other' },
+        ]),
+    ],
+  ])('when the %s fails', (name, notify) => {
+    beforeEach(async () => {
+      jest.spyOn(DiscordService, 'sendDirectMessages').mockImplementation(() => {
+        throw new Error('Discord is down')
+      })
+      await notify()
+      await flushBackgroundTasks()
+    })
+
+    it('should report the proposal it failed for by its id, and nothing its author wrote', () => {
+      expect(report).toHaveBeenCalledWith(
+        expect.stringContaining(name),
+        expect.objectContaining({ proposalId: 'proposal-1' })
+      )
+      expect(reported()).not.toContain('jane@example.com')
+      expect(reported()).not.toContain('Jane Doe')
+    })
+  })
+
   describe('when notifying about a new comment fails', () => {
     const event = {
       id: 'event-1',
@@ -159,11 +191,21 @@ describe('NotificationService error reports', () => {
     } as unknown as ProposalCommentedEvent
 
     beforeEach(async () => {
-      jest
-        .spyOn(jest.requireActual('../entities/Proposal/model').default, 'getProposal')
-        .mockRejectedValue(new Error('database is down'))
+      jest.spyOn(ProposalModel, 'getProposal').mockRejectedValue(new Error('database is down'))
       NotificationService.newCommentOnProposal(event)
+      NotificationService.newCommentOnProjectUpdate({
+        ...event,
+        id: 'event-2',
+        event_data: { ...event.event_data, update_id: 'update-1' },
+      } as never)
       await flushBackgroundTasks()
+    })
+
+    it('should report an update comment the same way', () => {
+      expect(report).toHaveBeenCalledWith(
+        'Error sending notifications for new comment on project update',
+        expect.objectContaining({ proposal_id: 'proposal-1', update_id: 'update-1', event_id: 'event-2' })
+      )
     })
 
     it('should report the event by its id, not the comment', () => {

@@ -11,16 +11,22 @@ export const SECRET_KEY_NAME = new RegExp(String.raw`^${SECRET_NAME}$`, 'i')
 const SECRET_JSON_FIELD = new RegExp(String.raw`("${SECRET_NAME}"\s*:\s*")[^"]*`, 'gi')
 
 // Names whose value says who a person is or how to reach them. Like secret names, any prefix is allowed, so
-// userEmail, contact_email and to_recipients match. Wallet addresses are not here: they are public, on-chain
+// userEmail, contact_email and to_recipients match. So do hasEmail, sendEmail, microphone and telephone: their
+// value is blanked, which loses nothing personal. Wallet addresses are not here: they are public, on-chain
 // identifiers, and most reports need one to be of any use.
 const PERSONAL_NAMES = String.raw`e[_-]?mails?|e[_-]?mail[_-]?address(?:es)?|recipients?|phone(?:[_-]?numbers?)?`
 
 /** An object key whose value is personal data whatever it looks like. */
 export const PERSONAL_KEY_NAME = new RegExp(String.raw`^[\w.-]*?(?:${PERSONAL_NAMES})$`, 'i')
 
-// Anything shaped like an email address, wherever it sits in a text. The last label must be letters, so a
-// version like package@1.2.3 is not one. A URL's credentials are gone by the time this runs.
-const EMAIL_ADDRESS = /[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}/g
+// Anything shaped like an email address, wherever it sits in a text, with its "@" as it is or URL-encoded. The
+// last label must be letters, so a version like package@1.2.3 is not one. A URL's credentials are gone by the
+// time this runs.
+// This runs over text that callers of a public endpoint choose, so it must stay linear: a match can only start
+// where a run of address characters starts, and every part is bounded. Without that, a long run with no "@" in
+// it (calldata, a base64 body) is rescanned from each of its positions.
+const EMAIL_ADDRESS =
+  /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}(?:@|%40)(?:[A-Za-z0-9-]{1,63}\.){1,8}[A-Za-z]{2,63}/gi
 
 const REDACTED_EMAIL = '<redacted email>'
 

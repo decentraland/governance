@@ -4,6 +4,7 @@ import logger from '../utils/logger'
 
 import {
   ErrorService,
+  MAX_TEXT_LENGTH,
   REPORT_WINDOW_MS,
   getFingerprint,
   getRollbarConfig,
@@ -441,6 +442,28 @@ describe('ErrorService.report', () => {
       const extraInfo = { address: WALLET, addresses: [WALLET], recipientsCount: 2, proposalId: 'p-1', userId: '42' }
       ErrorService.report('Error sending push notification', extraInfo)
       expect(loggerError).toHaveBeenCalledWith('Error sending push notification', extraInfo)
+    })
+  })
+
+  describe('when a text is longer than what a report needs', () => {
+    it('should cut it, saying how much is missing', () => {
+      ErrorService.report('Error calling contract', { error: `call failed data="0x${'ab'.repeat(60_000)}"` })
+      const { error } = loggerError.mock.calls[0][1]
+      expect(error.length).toBeLessThan(MAX_TEXT_LENGTH + 50)
+      expect(error).toMatch(/^call failed data="0x(ab)+… \[\d+ more characters\]$/)
+    })
+
+    // Half an address would no longer look like one.
+    it('should not leave half of an email address or a key at the cut', () => {
+      const padding = 'x '.repeat(MAX_TEXT_LENGTH / 2 - 3)
+      ErrorService.report('Error subscribing to newsletter', { error: `${padding}jane@example.com and more` })
+      const { error } = loggerError.mock.calls[0][1]
+      expect(error).not.toContain('jane')
+    })
+
+    it('should cut the reported message as well', () => {
+      ErrorService.report('x'.repeat(50_000))
+      expect(rollbarError.mock.calls[0][0].length).toBeLessThan(MAX_TEXT_LENGTH + 50)
     })
   })
 
