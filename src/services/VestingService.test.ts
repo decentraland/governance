@@ -9,6 +9,7 @@ import logger from '../utils/logger'
 import CacheService from './CacheService'
 import { ErrorService } from './ErrorService'
 import {
+  ALL_VESTINGS_MAX_STALE_AGE,
   ALL_VESTINGS_RETRY_AFTER,
   MAX_CONCURRENT_VESTING_FALLBACKS,
   SUBGRAPH_LIST_FAILURE_REPORT_INTERVAL,
@@ -381,7 +382,7 @@ describe('VestingService', () => {
       it('should report it once for the whole request', () => {
         expect(report).toHaveBeenCalledTimes(1)
         expect(report).toHaveBeenCalledWith(
-          'Unable to fetch vestings list from the subgraph',
+          'Unable to fetch vestings by address from the subgraph',
           expect.objectContaining({ error, addresses: 2 })
         )
       })
@@ -398,7 +399,7 @@ describe('VestingService', () => {
         await VestingService.getVestings([VESTING_ADDRESS])
         expect(report).toHaveBeenCalledTimes(1)
         expect(logger.warn).toHaveBeenCalledWith(
-          'Unable to fetch vestings list from the subgraph',
+          'Unable to fetch vestings by address from the subgraph',
           expect.objectContaining({ error: expect.objectContaining({ message: error.message }) })
         )
       })
@@ -551,10 +552,77 @@ describe('VestingService', () => {
     })
 
     describe('when a vesting in the list cannot be parsed', () => {
-      it('should fail like the subgraph did, rather than return a partial list', async () => {
+      beforeEach(async () => {
         getVestings.mockResolvedValue([subgraphVesting(), { id: OTHER_ADDRESS } as SubgraphVesting])
+        await VestingService.getAllVestings().catch(() => undefined)
+      })
+
+      it('should fail rather than return a list with a hole in it', async () => {
+        jest.spyOn(Date, 'now').mockReturnValue(Date.now() + ALL_VESTINGS_RETRY_AFTER)
         await expect(VestingService.getAllVestings()).rejects.toThrow('Unable to load vestings from the subgraph')
+      })
+
+      it('should report it as a parsing problem, not as the subgraph failing', () => {
         expect(report).toHaveBeenCalledTimes(1)
+        expect(report).toHaveBeenCalledWith('Unable to parse vestings list from the subgraph', expect.anything())
+      })
+    })
+
+    describe('when the list it had is more than a day old', () => {
+      beforeEach(async () => {
+        getVestings.mockResolvedValueOnce([subgraphVesting()])
+        await VestingService.getAllVestings()
+        CacheService.remove('vesting-subgraph-data')
+        getVestings.mockRejectedValue(error)
+        jest.spyOn(Date, 'now').mockReturnValue(Date.now() + ALL_VESTINGS_MAX_STALE_AGE + 1)
+      })
+
+      it('should throw instead of serving it', async () => {
+        await expect(VestingService.getAllVestings()).rejects.toThrow('Unable to load vestings from the subgraph')
+      })
+
+      it('should report that no list was served', async () => {
+        await VestingService.getAllVestings().catch(() => undefined)
+        expect(report).toHaveBeenCalledWith(
+          'Unable to fetch vestings list from the subgraph',
+          expect.objectContaining({ servedStaleList: false })
+        )
+      })
+    })
+
+    describe('when several requests miss the cache at once', () => {
+      it('should ask the subgraph once for all of them', async () => {
+        getVestings.mockImplementation(() => new Promise((resolve) => setImmediate(() => resolve([subgraphVesting()]))))
+        const results = await Promise.all([
+          VestingService.getAllVestings(),
+          VestingService.getAllVestings(),
+          VestingService.getAllVestings(),
+        ])
+        expect(getVestings).toHaveBeenCalledTimes(1)
+        expect(results[1]).toBe(results[0])
+      })
+
+      it('should fail all of them with one report when the subgraph fails', async () => {
+        getVestings.mockImplementation(() => new Promise((_, reject) => setImmediate(() => reject(error))))
+        const results = await Promise.allSettled([VestingService.getAllVestings(), VestingService.getAllVestings()])
+        expect(results.map(({ status }) => status)).toEqual(['rejected', 'rejected'])
+        expect(getVestings).toHaveBeenCalledTimes(1)
+        expect(report).toHaveBeenCalledTimes(1)
+      })
+    })
+
+    // A lookup by address that fell back to the contracts must not silence the list failing for everyone.
+    describe('when a lookup by address failed and was reported within the hour', () => {
+      beforeEach(async () => {
+        getVestings.mockRejectedValue(error)
+        jest.spyOn(VestingData, 'getVestingWithLogsFromAlchemy').mockResolvedValue({ logs: [] } as never)
+        await VestingService.getVestings([VESTING_ADDRESS])
+        await VestingService.getAllVestings().catch(() => undefined)
+      })
+
+      it('should still report the list failing', () => {
+        expect(report).toHaveBeenCalledWith('Unable to fetch vestings by address from the subgraph', expect.anything())
+        expect(report).toHaveBeenCalledWith('Unable to fetch vestings list from the subgraph', expect.anything())
       })
     })
   })
