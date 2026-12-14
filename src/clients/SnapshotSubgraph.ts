@@ -48,17 +48,15 @@ export class SnapshotSubgraph {
     key: 'delegatedTo' | 'delegatedFrom',
     variables: { address: string; space: string; blockNumber?: string | number }
   ) {
-    const delegations: Delegation[] = await inBatches(
-      async (vars, skip, first) => {
-        const body = await queryGraphql<{ data?: Record<string, Delegation[]> }>(this.queryEndpoint, {
-          query: getDelegatedQuery(key, variables.blockNumber),
-          variables: { ...vars, skip, first },
-        })
-        return body?.data?.[key] || []
-      },
-      { ...variables },
-      500
-    )
+    // Named, since inBatches reports a failure under the name of the function it was running.
+    const fetchDelegates = async (vars: typeof variables, skip: number, first: number) => {
+      const body = await queryGraphql<{ data?: Record<string, Delegation[]> }>(this.queryEndpoint, {
+        query: getDelegatedQuery(key, variables.blockNumber),
+        variables: { ...vars, skip, first },
+      })
+      return body?.data?.[key] || []
+    }
+    const delegations: Delegation[] = await inBatches(fetchDelegates, { ...variables }, 500)
 
     return delegations
   }
@@ -68,17 +66,14 @@ export class SnapshotSubgraph {
       return []
     }
 
-    const delegations: Delegation[] = await inBatches(
-      async (vars, skip, batchSize) => {
-        const body = await queryGraphql<{ data?: { delegatedFrom?: Delegation[] } }>(this.queryEndpoint, {
-          query: PICKED_BY_QUERY,
-          variables: { ...vars, skip, first: batchSize },
-        })
-        return body?.data?.delegatedFrom || []
-      },
-      { address: addresses, space },
-      500
-    )
+    const fetchPickedBy = async (vars: { address: string[]; space: string }, skip: number, batchSize: number) => {
+      const body = await queryGraphql<{ data?: { delegatedFrom?: Delegation[] } }>(this.queryEndpoint, {
+        query: PICKED_BY_QUERY,
+        variables: { ...vars, skip, first: batchSize },
+      })
+      return body?.data?.delegatedFrom || []
+    }
+    const delegations: Delegation[] = await inBatches(fetchPickedBy, { address: addresses, space }, 500)
 
     const pickedBy = new Map<string, Set<string>>()
 

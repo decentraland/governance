@@ -25,14 +25,6 @@ export class Governance extends API {
     return (await this.fetch<ApiResponse<T>>(endpoint, options)).data
   }
 
-  async reportErrorToServer(message: string, extraInfo?: Record<string, unknown>) {
-    return await this.fetchApiResponse<string>(`/debug/report-error`, {
-      method: 'POST',
-      sign: true,
-      json: { message, extraInfo },
-    })
-  }
-
   async checkImage(imageUrl: string) {
     return await this.fetchApiResponse<boolean>(`/proposals/linked-wearables/image?url=${imageUrl}`)
   }

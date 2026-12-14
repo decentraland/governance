@@ -1,17 +1,12 @@
-import { Governance } from './Governance'
+import { ErrorService } from '../services/ErrorService'
 
+/**
+ * Error reports from the API clients (Snapshot, the transparency API, the LAND API…). They run on request paths,
+ * so an outage of the service behind them fails every request: each message goes to Rollbar once per window, and
+ * the rest are logged.
+ */
 export class ErrorClient {
   public static report(errorMsg: string, extraInfo?: Record<string, unknown>) {
-    try {
-      const isClientSide = typeof window !== 'undefined'
-      if (isClientSide) {
-        Governance.get().reportErrorToServer(errorMsg, extraInfo)
-      } else {
-        const ErrorService = require('../services/ErrorService.ts')
-        ErrorService.report(errorMsg, extraInfo)
-      }
-    } catch (e) {
-      console.error('Error reporting error', e)
-    }
+    ErrorService.reportOncePerWindow(errorMsg, extraInfo)
   }
 }

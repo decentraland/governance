@@ -46,9 +46,17 @@ describe('inBatches', () => {
       expect(result).toEqual([1, 2])
     })
 
-    it('should report the failure', async () => {
-      await inBatches(fetchFunction, {}, 2)
-      expect(ErrorClient.report).toHaveBeenCalled()
+    it('should report the failure with the error itself, under the name of the function it was running', async () => {
+      const fetchDelegates = (...args: unknown[]) => fetchFunction(...args)
+      await inBatches(fetchDelegates, {}, 2)
+      expect(ErrorClient.report).toHaveBeenCalledWith('Error while executing fetchDelegates in batches', {
+        error: new Error('gateway 500'),
+      })
+    })
+
+    it('should still report a function without a name', async () => {
+      await inBatches((...args: unknown[]) => fetchFunction(...args), {}, 2)
+      expect(ErrorClient.report).toHaveBeenCalledWith('Error while executing a query in batches', expect.anything())
     })
   })
 })

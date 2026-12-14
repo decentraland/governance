@@ -90,9 +90,7 @@ export async function inBatches<T, K>(
   } catch (error) {
     // Report the failure (so an upstream outage is visible, not silent) and return
     // whatever was collected so far instead of discarding partial results.
-    ErrorClient.report(`Error while executing ${fetchFunction.name} in batches: `, {
-      error: redactSecrets(`${error}`),
-    })
+    ErrorClient.report(`Error while executing ${fetchFunction.name || 'a query'} in batches`, { error })
     return allResults
   }
 }
