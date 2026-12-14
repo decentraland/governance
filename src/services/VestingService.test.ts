@@ -1,11 +1,21 @@
 import * as VestingData from '../clients/VestingData'
+import { VestingWithLogs } from '../clients/VestingData'
 import { SubgraphVesting } from '../clients/VestingSubgraphTypes'
 import { VestingsSubgraph } from '../clients/VestingsSubgraph'
 import { VestingStatus } from '../entities/Grant/types'
 import { ContractVersion, TopicsByVersion } from '../utils/contracts/vesting'
+import logger from '../utils/logger'
 
+import CacheService from './CacheService'
 import { ErrorService } from './ErrorService'
-import { MAX_CONCURRENT_VESTING_FALLBACKS, VestingService } from './VestingService'
+import {
+  ALL_VESTINGS_MAX_STALE_AGE,
+  ALL_VESTINGS_RETRY_AFTER,
+  MAX_CONCURRENT_VESTING_FALLBACKS,
+  SUBGRAPH_LIST_FAILURE_REPORT_INTERVAL,
+  VestingService,
+  resetVestingSubgraphState,
+} from './VestingService'
 
 const VESTING_ADDRESS = '0x1111111111111111111111111111111111111111'
 const OTHER_ADDRESS = '0x2222222222222222222222222222222222222222'
@@ -248,6 +258,20 @@ describe('VestingService', () => {
   })
 
   describe('VestingService.getVestings', () => {
+    let fromContract: jest.SpyInstance
+    let report: jest.SpyInstance
+
+    beforeEach(() => {
+      resetVestingSubgraphState()
+      report = jest.spyOn(ErrorService, 'report').mockImplementation(() => undefined)
+      jest.spyOn(logger, 'warn').mockImplementation(() => undefined)
+      fromContract = jest
+        .spyOn(VestingData, 'getVestingWithLogsFromAlchemy')
+        .mockImplementation(
+          async (address) => ({ address, logs: [], start_at: new Date().toISOString() } as never as VestingWithLogs)
+        )
+    })
+
     describe('when no addresses are given', () => {
       it('should return nothing without querying', async () => {
         const getVestings = jest.fn()
@@ -263,7 +287,6 @@ describe('VestingService', () => {
       beforeEach(async () => {
         getVestings = jest.fn().mockResolvedValue([])
         jest.spyOn(VestingsSubgraph, 'get').mockReturnValue({ getVestings } as never)
-        jest.spyOn(VestingService, 'getVestingWithLogs').mockRejectedValue(new Error('not found'))
         await VestingService.getVestings([VESTING_ADDRESS, VESTING_ADDRESS.toUpperCase().replace('0X', '0x')])
       })
 
@@ -279,7 +302,6 @@ describe('VestingService', () => {
       beforeEach(async () => {
         getVestings = jest.fn().mockResolvedValue([])
         jest.spyOn(VestingsSubgraph, 'get').mockReturnValue({ getVestings } as never)
-        jest.spyOn(VestingService, 'getVestingWithLogs').mockRejectedValue(new Error('not found'))
         await VestingService.getVestings([VESTING_ADDRESS.toUpperCase()])
       })
 
@@ -288,41 +310,49 @@ describe('VestingService', () => {
       })
 
       it('should fall back with the lowercased address too', () => {
-        expect(VestingService.getVestingWithLogs).toHaveBeenCalledWith(VESTING_ADDRESS)
+        expect(fromContract).toHaveBeenCalledWith(VESTING_ADDRESS)
       })
     })
 
     describe('when an address is missing from the subgraph', () => {
+      let getVesting: jest.Mock
       let result: Awaited<ReturnType<typeof VestingService.getVestings>>
 
       beforeEach(async () => {
+        getVesting = jest.fn()
         jest
           .spyOn(VestingsSubgraph, 'get')
-          .mockReturnValue({ getVestings: jest.fn().mockResolvedValue([subgraphVesting()]) } as never)
-        jest
-          .spyOn(VestingService, 'getVestingWithLogs')
-          .mockResolvedValue({ address: OTHER_ADDRESS, logs: [], start_at: new Date().toISOString() } as never)
+          .mockReturnValue({ getVestings: jest.fn().mockResolvedValue([subgraphVesting()]), getVesting } as never)
         result = await VestingService.getVestings([VESTING_ADDRESS, OTHER_ADDRESS])
       })
 
-      it('should fall back to fetching it directly', () => {
-        expect(VestingService.getVestingWithLogs).toHaveBeenCalledWith(OTHER_ADDRESS)
+      it('should read it from its contract', () => {
+        expect(fromContract).toHaveBeenCalledTimes(1)
+        expect(fromContract).toHaveBeenCalledWith(OTHER_ADDRESS)
       })
 
-      it('should return both the subgraph and the fallback results', () => {
-        expect(result).toHaveLength(2)
+      it('should not ask the subgraph for it a second time', () => {
+        expect(getVesting).not.toHaveBeenCalled()
+      })
+
+      it('should return both the subgraph and the contract results', () => {
+        expect(result.map(({ address }) => address).sort()).toEqual([VESTING_ADDRESS, OTHER_ADDRESS])
+      })
+
+      it('should not report an error', () => {
+        expect(report).not.toHaveBeenCalled()
       })
     })
 
     // One address failing everywhere must not lose the ones that resolved.
-    describe('when the fallback also fails for an address', () => {
+    describe('when the contract read also fails for an address', () => {
       let result: Awaited<ReturnType<typeof VestingService.getVestings>>
 
       beforeEach(async () => {
         jest
           .spyOn(VestingsSubgraph, 'get')
           .mockReturnValue({ getVestings: jest.fn().mockResolvedValue([subgraphVesting()]) } as never)
-        jest.spyOn(VestingService, 'getVestingWithLogs').mockRejectedValue(new Error('nowhere to be found'))
+        fromContract.mockRejectedValue(new Error('nowhere to be found'))
         result = await VestingService.getVestings([VESTING_ADDRESS, OTHER_ADDRESS])
       })
 
@@ -332,6 +362,52 @@ describe('VestingService', () => {
 
       it('should still return the one that could', () => {
         expect(result[0].address).toBe(VESTING_ADDRESS)
+      })
+    })
+
+    // A failure used to look like "the subgraph indexes none of these", with nothing reported.
+    describe('when the subgraph request fails', () => {
+      const error = new Error('GraphQL request failed with status 503')
+      let getVesting: jest.Mock
+      let result: Awaited<ReturnType<typeof VestingService.getVestings>>
+
+      beforeEach(async () => {
+        getVesting = jest.fn()
+        jest
+          .spyOn(VestingsSubgraph, 'get')
+          .mockReturnValue({ getVestings: jest.fn().mockRejectedValue(error), getVesting } as never)
+        result = await VestingService.getVestings([VESTING_ADDRESS, OTHER_ADDRESS])
+      })
+
+      it('should report it once for the whole request', () => {
+        expect(report).toHaveBeenCalledTimes(1)
+        expect(report).toHaveBeenCalledWith(
+          'Unable to fetch vestings by address from the subgraph',
+          expect.objectContaining({ error, addresses: 2 })
+        )
+      })
+
+      it('should read every address from its contract', () => {
+        expect(result.map(({ address }) => address).sort()).toEqual([VESTING_ADDRESS, OTHER_ADDRESS])
+      })
+
+      it('should not ask the failing subgraph again for each address', () => {
+        expect(getVesting).not.toHaveBeenCalled()
+      })
+
+      it('should only log a failure that follows within the hour', async () => {
+        await VestingService.getVestings([VESTING_ADDRESS])
+        expect(report).toHaveBeenCalledTimes(1)
+        expect(logger.warn).toHaveBeenCalledWith(
+          'Unable to fetch vestings by address from the subgraph',
+          expect.objectContaining({ error: expect.objectContaining({ message: error.message }) })
+        )
+      })
+
+      it('should report again once an hour has passed', async () => {
+        jest.spyOn(Date, 'now').mockReturnValue(Date.now() + SUBGRAPH_LIST_FAILURE_REPORT_INTERVAL)
+        await VestingService.getVestings([VESTING_ADDRESS])
+        expect(report).toHaveBeenCalledTimes(2)
       })
     })
 
@@ -350,7 +426,7 @@ describe('VestingService', () => {
         jest.spyOn(VestingsSubgraph, 'get').mockReturnValue({
           getVestings: jest.fn().mockResolvedValue([]),
         } as never)
-        jest.spyOn(VestingService, 'getVestingWithLogs').mockImplementation(async (address) => {
+        fromContract.mockImplementation(async (address) => {
           activeFallbacks += 1
           maximumActiveFallbacks = Math.max(maximumActiveFallbacks, activeFallbacks)
           await new Promise<void>((resolve) => setImmediate(resolve))
@@ -363,6 +439,201 @@ describe('VestingService', () => {
 
       it('should limit concurrent fallback lookups', () => {
         expect(maximumActiveFallbacks).toBe(MAX_CONCURRENT_VESTING_FALLBACKS)
+      })
+    })
+  })
+
+  describe('VestingService.getAllVestings', () => {
+    const error = new Error('GraphQL request failed with status 503')
+    let getVestings: jest.Mock
+    let report: jest.SpyInstance
+
+    beforeEach(() => {
+      resetVestingSubgraphState()
+      getVestings = jest.fn()
+      jest.spyOn(VestingsSubgraph, 'get').mockReturnValue({ getVestings } as never)
+      report = jest.spyOn(ErrorService, 'report').mockImplementation(() => undefined)
+      jest.spyOn(logger, 'warn').mockImplementation(() => undefined)
+    })
+
+    afterEach(() => {
+      resetVestingSubgraphState()
+    })
+
+    describe('when the subgraph answers', () => {
+      beforeEach(() => {
+        getVestings.mockResolvedValue([subgraphVesting()])
+      })
+
+      it('should return its vestings, parsed', async () => {
+        expect(await VestingService.getAllVestings()).toEqual([expect.objectContaining({ address: VESTING_ADDRESS })])
+      })
+
+      it('should answer the next call from the cache', async () => {
+        await VestingService.getAllVestings()
+        await VestingService.getAllVestings()
+        expect(getVestings).toHaveBeenCalledTimes(1)
+      })
+    })
+
+    describe('when the subgraph answers that it has no vestings', () => {
+      it('should return an empty list without reporting', async () => {
+        getVestings.mockResolvedValue([])
+        expect(await VestingService.getAllVestings()).toEqual([])
+        expect(report).not.toHaveBeenCalled()
+      })
+    })
+
+    // It used to return [] here, and cache it for an hour.
+    describe('when the subgraph fails and no list was loaded before', () => {
+      beforeEach(() => {
+        getVestings.mockRejectedValue(error)
+      })
+
+      it('should throw instead of returning an empty list', async () => {
+        await expect(VestingService.getAllVestings()).rejects.toThrow('Unable to load vestings from the subgraph')
+      })
+
+      it('should keep the cause', async () => {
+        await expect(VestingService.getAllVestings()).rejects.toMatchObject({ cause: error })
+      })
+
+      it('should report it', async () => {
+        await VestingService.getAllVestings().catch(() => undefined)
+        expect(report).toHaveBeenCalledWith(
+          'Unable to fetch vestings list from the subgraph',
+          expect.objectContaining({ error, servedStaleList: false })
+        )
+      })
+
+      it('should fail the calls right after without asking the subgraph or reporting again', async () => {
+        await VestingService.getAllVestings().catch(() => undefined)
+        await expect(VestingService.getAllVestings()).rejects.toThrow('Unable to load vestings from the subgraph')
+        expect(getVestings).toHaveBeenCalledTimes(1)
+        expect(report).toHaveBeenCalledTimes(1)
+      })
+
+      it('should ask the subgraph again after a minute, and recover', async () => {
+        await VestingService.getAllVestings().catch(() => undefined)
+        jest.spyOn(Date, 'now').mockReturnValue(Date.now() + ALL_VESTINGS_RETRY_AFTER)
+        getVestings.mockResolvedValue([subgraphVesting()])
+        expect(await VestingService.getAllVestings()).toHaveLength(1)
+      })
+    })
+
+    describe('when the subgraph fails after a list was loaded', () => {
+      let stale: Awaited<ReturnType<typeof VestingService.getAllVestings>>
+      let result: Awaited<ReturnType<typeof VestingService.getAllVestings>>
+
+      beforeEach(async () => {
+        getVestings.mockResolvedValueOnce([subgraphVesting()])
+        stale = await VestingService.getAllVestings()
+        // The cache entry expires after an hour; the list itself is kept.
+        CacheService.remove('vesting-subgraph-data')
+        getVestings.mockRejectedValue(error)
+        result = await VestingService.getAllVestings()
+      })
+
+      it('should return the list it had', () => {
+        expect(result).toBe(stale)
+      })
+
+      it('should report the failure, saying that an older list was served', () => {
+        expect(report).toHaveBeenCalledWith(
+          'Unable to fetch vestings list from the subgraph',
+          expect.objectContaining({ error, servedStaleList: true, staleForMinutes: 0 })
+        )
+      })
+
+      it('should not ask the subgraph again for the calls right after', async () => {
+        await VestingService.getAllVestings()
+        expect(getVestings).toHaveBeenCalledTimes(2)
+      })
+    })
+
+    describe('when a vesting in the list cannot be parsed', () => {
+      beforeEach(async () => {
+        getVestings.mockResolvedValue([subgraphVesting(), { id: OTHER_ADDRESS } as SubgraphVesting])
+        await VestingService.getAllVestings().catch(() => undefined)
+      })
+
+      it('should fail rather than return a list with a hole in it', async () => {
+        jest.spyOn(Date, 'now').mockReturnValue(Date.now() + ALL_VESTINGS_RETRY_AFTER)
+        await expect(VestingService.getAllVestings()).rejects.toThrow('Unable to load vestings from the subgraph')
+      })
+
+      it('should report it as a parsing problem, not as the subgraph failing', () => {
+        expect(report).toHaveBeenCalledTimes(1)
+        expect(report).toHaveBeenCalledWith('Unable to parse vestings list from the subgraph', expect.anything())
+      })
+    })
+
+    describe('when the list it had is more than a day old', () => {
+      beforeEach(async () => {
+        getVestings.mockResolvedValueOnce([subgraphVesting()])
+        await VestingService.getAllVestings()
+        CacheService.remove('vesting-subgraph-data')
+        getVestings.mockRejectedValue(error)
+        jest.spyOn(Date, 'now').mockReturnValue(Date.now() + ALL_VESTINGS_MAX_STALE_AGE + 1)
+      })
+
+      it('should throw instead of serving it', async () => {
+        await expect(VestingService.getAllVestings()).rejects.toThrow('Unable to load vestings from the subgraph')
+      })
+
+      it('should report that no list was served', async () => {
+        await VestingService.getAllVestings().catch(() => undefined)
+        expect(report).toHaveBeenCalledWith(
+          'Unable to fetch vestings list from the subgraph',
+          expect.objectContaining({ servedStaleList: false })
+        )
+      })
+    })
+
+    describe('when several requests miss the cache at once', () => {
+      it('should ask the subgraph once for all of them', async () => {
+        getVestings.mockImplementation(() => new Promise((resolve) => setImmediate(() => resolve([subgraphVesting()]))))
+        const results = await Promise.all([
+          VestingService.getAllVestings(),
+          VestingService.getAllVestings(),
+          VestingService.getAllVestings(),
+        ])
+        expect(getVestings).toHaveBeenCalledTimes(1)
+        expect(results[1]).toBe(results[0])
+      })
+
+      it('should fail all of them with one report when the subgraph fails', async () => {
+        getVestings.mockImplementation(() => new Promise((_, reject) => setImmediate(() => reject(error))))
+        const results = await Promise.allSettled([VestingService.getAllVestings(), VestingService.getAllVestings()])
+        expect(results.map(({ status }) => status)).toEqual(['rejected', 'rejected'])
+        expect(getVestings).toHaveBeenCalledTimes(1)
+        expect(report).toHaveBeenCalledTimes(1)
+      })
+    })
+
+    // A lookup by address that fell back to the contracts must not silence the list failing for everyone.
+    describe('when a lookup by address failed and was reported within the hour', () => {
+      beforeEach(async () => {
+        getVestings.mockRejectedValue(error)
+        jest.spyOn(VestingData, 'getVestingWithLogsFromAlchemy').mockResolvedValue({ logs: [] } as never)
+        await VestingService.getVestings([VESTING_ADDRESS])
+        await VestingService.getAllVestings().catch(() => undefined)
+      })
+
+      it('should still report the list failing', () => {
+        expect(report).toHaveBeenCalledWith('Unable to fetch vestings by address from the subgraph', expect.anything())
+        expect(report).toHaveBeenCalledWith('Unable to fetch vestings list from the subgraph', expect.anything())
+      })
+    })
+  })
+
+  describe('VestingService.getVestingsWithRecentlyEndedCliffs', () => {
+    describe('when the subgraph fails', () => {
+      it('should throw, so the job reports it instead of notifying nobody', async () => {
+        jest.spyOn(VestingsSubgraph, 'get').mockReturnValue({
+          getVestingsWithRecentlyEndedCliffs: jest.fn().mockRejectedValue(new Error('status 503')),
+        } as never)
+        await expect(VestingService.getVestingsWithRecentlyEndedCliffs()).rejects.toThrow('status 503')
       })
     })
   })
