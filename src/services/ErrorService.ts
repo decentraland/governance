@@ -59,14 +59,17 @@ const MAX_DEPTH = 5
 // it costs time on the request path.
 export const MAX_TEXT_LENGTH = 10_000
 
-// Cut first, so redaction runs over a bounded text. The cut can land inside a key or an address, which would then
-// no longer look like one, so the unbroken run it lands in goes too.
+// Bounded before it is redacted, so redaction never runs over more than this. It runs a little past the cut and
+// the result is cut again: a key or an address the cut lands in is still whole when it is matched, and none of
+// those is anywhere near as long as the margin.
+const REDACTION_MARGIN = 1_000
+
 function redactText(text: string): string {
   if (text.length <= MAX_TEXT_LENGTH) {
     return redactSecrets(text)
   }
-  const kept = text.slice(0, MAX_TEXT_LENGTH).replace(/\S{0,200}$/, '')
-  return `${redactSecrets(kept)}… [${text.length - kept.length} more characters]`
+  const kept = redactSecrets(text.slice(0, MAX_TEXT_LENGTH + REDACTION_MARGIN)).slice(0, MAX_TEXT_LENGTH)
+  return `${kept}… [${text.length - MAX_TEXT_LENGTH} more characters]`
 }
 
 // The payload rollbar sends wraps the extra info a few levels down, so its redaction goes a little deeper.

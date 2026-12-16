@@ -24,9 +24,11 @@ export const PERSONAL_KEY_NAME = new RegExp(String.raw`^[\w.-]*?(?:${PERSONAL_NA
 // time this runs.
 // This runs over text that callers of a public endpoint choose, so it must stay linear: a match can only start
 // where a run of address characters starts, and every part is bounded. Without that, a long run with no "@" in
-// it (calldata, a base64 body) is rescanned from each of its positions.
+// it (calldata, a base64 body) is rescanned from each of its positions. A match can also start right after a
+// %XX: in URL-encoded text the separators (%3D, %26) run into the address that follows them. For the same
+// reason "%" is not taken as part of an address, or the match would swallow the encoded text before it.
 const EMAIL_ADDRESS =
-  /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}(?:@|%40)(?:[A-Za-z0-9-]{1,63}\.){1,8}[A-Za-z]{2,63}/gi
+  /(?:(?<![A-Za-z0-9._%+-])|(?<=%[0-9A-Fa-f]{2}))[A-Za-z0-9._+-]{1,64}(?:@|%40)(?:[A-Za-z0-9-]{1,63}\.){1,8}[A-Za-z]{2,63}/gi
 
 const REDACTED_EMAIL = '<redacted email>'
 
