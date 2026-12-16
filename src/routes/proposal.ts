@@ -559,7 +559,11 @@ export async function createProposal(proposalInCreation: ProposalInCreation) {
     const errorTitle = 'Error creating proposal'
     ErrorService.report(errorTitle, {
       error,
-      proposal: JSON.stringify(proposalInCreation),
+      // Not the whole proposal: a grant's or a bid's configuration holds the applicant's email and what they
+      // wrote about themselves and their team.
+      type: proposalInCreation.type,
+      user: proposalInCreation.user,
+      configurationFields: Object.keys(proposalInCreation.configuration || {}),
       category: ErrorCategory.Proposal,
     })
     throw new RequestError(

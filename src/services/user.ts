@@ -131,8 +131,9 @@ export class UserService {
     try {
       await DiscordService.deleteVerificationMessage(validationComment.id)
     } catch (error) {
+      // The message id is what a cleanup needs. The address is left out: with the message, it would tie a wallet
+      // to a Discord account.
       ErrorService.report('Could not delete a completed Discord verification message', {
-        address: user,
         messageId: validationComment.id,
         error: `${error}`,
         category: ErrorCategory.Discord,
@@ -146,9 +147,9 @@ export class UserService {
         fields: [],
       })
     } catch (error) {
+      // The Discord user id is left out: next to the address, it would tie a wallet to a Discord account.
       ErrorService.report('Could not enqueue the Discord verification confirmation', {
         address: user,
-        discordUserId: validationComment.userId,
         error: `${error}`,
         category: ErrorCategory.Discord,
       })

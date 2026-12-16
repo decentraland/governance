@@ -6,10 +6,11 @@ import ProposalModel from '../entities/Proposal/model'
 import { createTestProposal } from '../entities/Proposal/testHelpers'
 import { ProposalStatus, ProposalType } from '../entities/Proposal/types'
 import { DiscourseService } from '../services/DiscourseService'
+import { ErrorService } from '../services/ErrorService'
 import { ProposalService } from '../services/ProposalService'
 import * as validations from '../utils/validations'
 
-import proposal from './proposal'
+import proposal, { createProposal } from './proposal'
 import { createTestApp } from './testApp'
 
 const COUNCIL_ADDRESS = '0x2AC89522CB415AC333E64F52a1a5693218cEBD58'
@@ -526,5 +527,42 @@ describe('the proposal routes', () => {
         expect(isValidImage).toHaveBeenCalledWith('https://untrusted.example/a.png')
       })
     })
+  })
+})
+
+describe('createProposal, when the proposal cannot be created', () => {
+  const USER = '0x1111111111111111111111111111111111111111'
+  let report: jest.SpyInstance
+
+  beforeEach(async () => {
+    report = jest.spyOn(ErrorService, 'report').mockImplementation(() => undefined)
+    jest.spyOn(ProposalService, 'createProposal').mockRejectedValue(new Error('snapshot is down'))
+    await createProposal({
+      type: ProposalType.Grant,
+      user: USER,
+      configuration: { title: 'A grant', email: 'jane@example.com', members: [{ name: 'Jane Doe', about: 'Me' }] },
+    } as never).catch(() => undefined)
+  })
+
+  afterEach(() => {
+    jest.restoreAllMocks()
+  })
+
+  it('should report its type, its author and which fields it had', () => {
+    expect(report).toHaveBeenCalledWith(
+      'Error creating proposal',
+      expect.objectContaining({
+        type: ProposalType.Grant,
+        user: USER,
+        configurationFields: ['title', 'email', 'members'],
+      })
+    )
+  })
+
+  // A grant's configuration holds the applicant's email and what they wrote about their team.
+  it('should not report what the applicant wrote', () => {
+    const reported = JSON.stringify(report.mock.calls)
+    expect(reported).not.toContain('jane@example.com')
+    expect(reported).not.toContain('Jane Doe')
   })
 })

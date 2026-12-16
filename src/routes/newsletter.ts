@@ -31,8 +31,10 @@ async function handleSubscription(req: Request): Promise<NewsletterSubscriptionR
   const data = await response.json()
 
   if (data.errors) {
+    // Without the subscriber's email: Beehiiv's own errors say what it rejected, and ErrorService redacts any
+    // address they quote back.
     ErrorService.report('Error subscribing to newsletter', {
-      email,
+      status: response.status,
       error: JSON.stringify(data.errors),
       category: ErrorCategory.Newsletter,
     })

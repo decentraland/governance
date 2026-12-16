@@ -3,7 +3,7 @@ import Rollbar from 'rollbar'
 
 import { isProdEnv } from '../utils/governanceEnvs'
 import logger from '../utils/logger'
-import { SECRET_KEY_NAME, redactSecrets } from '../utils/redactSecrets'
+import { PERSONAL_KEY_NAME, SECRET_KEY_NAME, redactSecrets } from '../utils/redactSecrets'
 
 const FILTERED_ERRORS = ['FETCH_ERROR', 'ACTION_REJECTED']
 
@@ -54,6 +54,21 @@ function takeThrottledSlot(message: string, now: number): { send: boolean; skipp
 // times over. One budget for both is what also stops anything cyclic, even an error nested in its own cause.
 const MAX_DEPTH = 5
 
+// Texts are cut to this before they are redacted and sent. A stack or an error body is far shorter; what is
+// longer is data (calldata, an HTML page, whatever a client of the public report endpoint sends), and scanning
+// it costs time on the request path.
+export const MAX_TEXT_LENGTH = 10_000
+
+// Cut first, so redaction runs over a bounded text. The cut can land inside a key or an address, which would then
+// no longer look like one, so the unbroken run it lands in goes too.
+function redactText(text: string): string {
+  if (text.length <= MAX_TEXT_LENGTH) {
+    return redactSecrets(text)
+  }
+  const kept = text.slice(0, MAX_TEXT_LENGTH).replace(/\S{0,200}$/, '')
+  return `${redactSecrets(kept)}… [${text.length - kept.length} more characters]`
+}
+
 // The payload rollbar sends wraps the extra info a few levels down, so its redaction goes a little deeper.
 const MAX_PAYLOAD_DEPTH = 10
 
@@ -87,14 +102,18 @@ function messageOf(value: unknown): string {
 }
 
 /**
- * Makes a value safe to send and to log: Errors serialized, strings redacted, values under secret-looking keys
- * (authorization, api_key…) blanked, bigints (common in ethers values) turned into strings, objects with a
- * `toJSON` (dates, URLs, buffers) taken in their JSON form, and anything past `maxDepth` cut, so the JSON logger
- * can never throw on it.
+ * Makes a value safe to send and to log: Errors serialized, strings cut to MAX_TEXT_LENGTH and redacted (keys,
+ * and email addresses), values under secret-looking keys (authorization, api_key…) or personal ones (email,
+ * recipients, phone…) blanked, bigints (common in ethers values) turned into strings, objects with a `toJSON`
+ * (dates, URLs, buffers) taken in their JSON form, and anything past `maxDepth` cut, so the JSON logger can never
+ * throw on it.
+ *
+ * The personal-data part is a backstop for those keys and for email-shaped text, not a guarantee: a call site
+ * that passes a whole proposal or a comment still sends what people wrote in it. Reports should carry ids.
  */
 function serializeValue(value: unknown, depth = 0, maxDepth = MAX_DEPTH): unknown {
   if (typeof value === 'string') {
-    return redactSecrets(value)
+    return redactText(value)
   }
   if (typeof value === 'bigint') {
     return value.toString()
@@ -103,7 +122,7 @@ function serializeValue(value: unknown, depth = 0, maxDepth = MAX_DEPTH): unknow
     return value
   }
   if (depth >= maxDepth) {
-    return value instanceof Error ? `${value.name}: ${redactSecrets(String(value.message))}` : '[Truncated]'
+    return value instanceof Error ? `${value.name}: ${redactText(String(value.message))}` : '[Truncated]'
   }
   if (value instanceof Error) {
     return serializeError(value, depth)
@@ -120,13 +139,16 @@ function serializeValue(value: unknown, depth = 0, maxDepth = MAX_DEPTH): unknow
     }
   }
   return Object.fromEntries(
-    Object.entries(value).map(([key, item]) => [
-      key,
-      SECRET_KEY_NAME.test(key) && item !== undefined && item !== null
-        ? '<redacted>'
-        : serializeValue(item, depth + 1, maxDepth),
-    ])
+    Object.entries(value).map(([key, item]) => [key, serializeField(key, item, depth + 1, maxDepth)])
   )
+}
+
+// A value in the light of the key it sits under: blanked when the key names a secret or personal data.
+function serializeField(key: string, value: unknown, depth = 0, maxDepth = MAX_DEPTH): unknown {
+  if ((SECRET_KEY_NAME.test(key) || PERSONAL_KEY_NAME.test(key)) && value !== undefined && value !== null) {
+    return '<redacted>'
+  }
+  return serializeValue(value, depth, maxDepth)
 }
 
 /**
@@ -135,9 +157,9 @@ function serializeValue(value: unknown, depth = 0, maxDepth = MAX_DEPTH): unknow
  */
 export function serializeError(error: Error, depth = 0): SerializedError {
   const { cause, errors } = error as Error & LinkedErrors
-  const serialized: SerializedError = { name: error.name, message: redactSecrets(String(error.message ?? '')) }
+  const serialized: SerializedError = { name: error.name, message: redactText(String(error.message ?? '')) }
   if (error.stack) {
-    serialized.stack = redactSecrets(error.stack)
+    serialized.stack = redactText(error.stack)
   }
   for (const detail of ERROR_DETAILS) {
     const value = (error as unknown as Record<string, unknown>)[detail]
@@ -161,9 +183,9 @@ export function serializeError(error: Error, depth = 0): SerializedError {
  */
 export function toReportableError(error: Error, depth = 0, seen = new Set<unknown>()): Error {
   seen.add(error)
-  const copy = new Error(redactSecrets(String(error.message ?? ''))) as Error & LinkedErrors
+  const copy = new Error(redactText(String(error.message ?? ''))) as Error & LinkedErrors
   copy.name = error.name
-  copy.stack = error.stack ? redactSecrets(error.stack) : `${copy.name}: ${copy.message}`
+  copy.stack = error.stack ? redactText(error.stack) : `${copy.name}: ${copy.message}`
   const { cause, nested, errors } = error as Error & LinkedErrors
   const next = nested || cause
   if (next instanceof Error && depth < MAX_DEPTH && !seen.has(next)) {
@@ -171,7 +193,7 @@ export function toReportableError(error: Error, depth = 0, seen = new Set<unknow
   }
   // rollbar takes the first one's message when the error's own is empty, as undici's AggregateError's is.
   if (Array.isArray(errors) && errors.length > 0) {
-    copy.errors = errors.slice(0, MAX_AGGREGATED_ERRORS).map((inner) => ({ message: redactSecrets(messageOf(inner)) }))
+    copy.errors = errors.slice(0, MAX_AGGREGATED_ERRORS).map((inner) => ({ message: redactText(messageOf(inner)) }))
   }
   return copy
 }
@@ -185,18 +207,18 @@ function serializeExtraInfo(errorOrMessage: unknown, extraInfo?: Record<string, 
   if (entries.length === 0) {
     return extraInfo
   }
-  return Object.fromEntries(entries.map(([key, value]) => [key, serializeValue(value)]))
+  return Object.fromEntries(entries.map(([key, value]) => [key, serializeField(key, value)]))
 }
 
 // Some callers hand over a caught error where a message is expected, despite the type.
 function toMessage(errorOrMessage: unknown): string {
   if (typeof errorOrMessage === 'string') {
-    return redactSecrets(errorOrMessage)
+    return redactText(errorOrMessage)
   }
   if (errorOrMessage instanceof Error) {
-    return redactSecrets(errorOrMessage.message || errorOrMessage.name)
+    return redactText(errorOrMessage.message || errorOrMessage.name)
   }
-  return redactSecrets(String(errorOrMessage))
+  return redactText(String(errorOrMessage))
 }
 
 function findError(errorOrMessage: unknown, extraInfo?: Record<string, unknown>): Error | undefined {
@@ -242,7 +264,7 @@ function redactFields<T extends Record<string, unknown>>(target: T | undefined, 
   for (const field of fields) {
     const value = target?.[field]
     if (target && typeof value === 'string') {
-      target[field] = redactSecrets(value) as T[keyof T]
+      target[field] = redactText(value) as T[keyof T]
     }
   }
 }
@@ -265,7 +287,7 @@ export function redactPayload(payload: Rollbar.Dictionary) {
     const custom = payload.custom as Record<string, unknown> | undefined
     for (const key of Object.keys(custom || {})) {
       if (key in payload) {
-        payload[key] = serializeValue(payload[key], 0, MAX_PAYLOAD_DEPTH)
+        payload[key] = serializeField(key, payload[key], 0, MAX_PAYLOAD_DEPTH)
       }
     }
     if (custom) {

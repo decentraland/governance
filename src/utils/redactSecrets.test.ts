@@ -85,7 +85,7 @@ describe('redactSecrets', () => {
   describe('when an "@" appears in the query or fragment of a url without credentials', () => {
     it('should keep the host', () => {
       expect(redactSecrets('GET https://gov.decentraland.org?email=a@b.com failed')).toBe(
-        'GET https://gov.decentraland.org?email=a@b.com failed'
+        'GET https://gov.decentraland.org?email=<redacted email> failed'
       )
       expect(redactSecrets('GET https://gov.decentraland.org/profile#a@b failed')).toBe(
         'GET https://gov.decentraland.org/profile#a@b failed'
@@ -157,6 +157,62 @@ describe('redactSecrets', () => {
   describe('when the text contains no secrets', () => {
     it('should return it unchanged', () => {
       expect(redactSecrets('some error without a url')).toBe('some error without a url')
+    })
+  })
+
+  describe('when the text holds an email address', () => {
+    it('should blank it, wherever it sits', () => {
+      expect(redactSecrets('Invalid email jane.doe+dao@example.co.uk, try again')).toBe(
+        'Invalid email <redacted email>, try again'
+      )
+      expect(redactSecrets('[{"message":"jane@example.com is already subscribed"}]')).toBe(
+        '[{"message":"<redacted email> is already subscribed"}]'
+      )
+    })
+
+    it('should blank every one of them', () => {
+      expect(redactSecrets('to: a@example.com, b@example.org')).toBe('to: <redacted email>, <redacted email>')
+    })
+  })
+
+  describe('when the "@" of an email address is URL-encoded', () => {
+    it('should blank it too', () => {
+      expect(redactSecrets('GET /subscribe?email=jane%40example.com failed')).toBe(
+        'GET /subscribe?email=<redacted email> failed'
+      )
+    })
+  })
+
+  // The pattern has to stay linear: this text reaches it from a public endpoint, and from errors quoting calldata.
+  describe.each([
+    ['a long run of hex, like calldata', `0x${'ab12'.repeat(50_000)}`],
+    ['a long run of letters ending in an "@"', `${'a'.repeat(200_000)}@`],
+    ['a long run of labels after an "@"', `a@${'a-'.repeat(100_000)}`],
+    ['many short words with an "@" each', 'a@b '.repeat(50_000)],
+  ])('when the text is %s', (_name, text) => {
+    it('should be done in well under a second', () => {
+      const start = Date.now()
+      redactSecrets(text)
+      expect(Date.now() - start).toBeLessThan(500)
+    })
+  })
+
+  describe('when the text holds an "@" that is not an email address', () => {
+    it('should keep a package version', () => {
+      expect(redactSecrets('at node_modules/rollbar@2.26.2/src/server/rollbar.js')).toBe(
+        'at node_modules/rollbar@2.26.2/src/server/rollbar.js'
+      )
+    })
+
+    it('should keep a scoped package and a mention', () => {
+      expect(redactSecrets('Cannot find module @dcl/schemas, ask @gino')).toBe(
+        'Cannot find module @dcl/schemas, ask @gino'
+      )
+    })
+
+    it('should keep a wallet address', () => {
+      const address = '0x7a3abf8897f31b56f09c6f69d074a393a905c1ac'
+      expect(redactSecrets(`No profile for ${address}`)).toBe(`No profile for ${address}`)
     })
   })
 })

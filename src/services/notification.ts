@@ -58,6 +58,18 @@ const NotificationIdentityType = {
 const ADDITIONAL_META_CUSTOM_TYPE = 0
 const ADDITIONAL_META_CUSTOM_TYPE_VERSION = 1
 
+// What a failed notification is reported with: which one it was (its type, the proposal or update it is about,
+// its link) and how many people it was for. Not who they are, nor the text they were sent: Rollbar does not need
+// the list of people behind a proposal, and whole proposals carry what applicants wrote about themselves.
+const MAX_REPORTED_EVENT_KEYS = 10
+
+function getRecipientsCount(recipient: Recipient) {
+  if (!recipient) {
+    return undefined
+  }
+  return Array.isArray(recipient) ? recipient.length : 1
+}
+
 export class NotificationService {
   static signer = getSigner()
 
@@ -112,9 +124,8 @@ export class NotificationService {
         error: `${error}`,
         category: ErrorCategory.Notifications,
         type,
-        title,
-        body,
-        recipient,
+        customType,
+        recipientsCount: getRecipientsCount(recipient),
         url,
       })
     }
@@ -140,7 +151,9 @@ export class NotificationService {
       ErrorService.report('Failed to send notification to DCL', {
         error: `${error}`,
         category: ErrorCategory.Notifications,
-        notifications,
+        notificationsCount: notifications.length,
+        types: [...new Set(notifications.map(({ type }) => type))],
+        eventKeys: [...new Set(notifications.map(({ eventKey }) => eventKey))].slice(0, MAX_REPORTED_EVENT_KEYS),
       })
     }
   }
@@ -231,7 +244,7 @@ export class NotificationService {
         ErrorService.report('Error sending proposal enacted notification', {
           error: `${error}`,
           category: ErrorCategory.Notifications,
-          proposal,
+          proposalId: proposal.id,
         })
       }
     })
@@ -282,7 +295,7 @@ export class NotificationService {
         ErrorService.report('Error sending co-author request notification', {
           error: `${error}`,
           category: ErrorCategory.Notifications,
-          proposal,
+          proposalId: proposal.id,
         })
       }
     })
@@ -333,7 +346,7 @@ export class NotificationService {
         ErrorService.report('Error sending pitch passed notification', {
           error: `${error}`,
           category: ErrorCategory.Notifications,
-          proposal,
+          proposalId: proposal.id,
         })
       }
     })
@@ -385,7 +398,7 @@ export class NotificationService {
         ErrorService.report('Error sending tender passed notification', {
           error: `${error}`,
           category: ErrorCategory.Notifications,
-          proposal,
+          proposalId: proposal.id,
         })
       }
     })
@@ -433,7 +446,7 @@ export class NotificationService {
         ErrorService.report('Error sending voting ended notification to authors', {
           error: `${error}`,
           category: ErrorCategory.Notifications,
-          proposal,
+          proposalId: proposal.id,
         })
       }
     })
@@ -485,7 +498,7 @@ export class NotificationService {
         ErrorService.report('Error sending voting ended notification to voters', {
           error: `${error}`,
           category: ErrorCategory.Notifications,
-          proposal,
+          proposalId: proposal.id,
         })
       }
     })
@@ -567,7 +580,7 @@ export class NotificationService {
           error: `${error}`,
           category: ErrorCategory.Notifications,
           proposal_id: proposalId,
-          event: commentEvent,
+          event_id: commentEvent.id,
         })
       }
     })
@@ -621,7 +634,7 @@ export class NotificationService {
           category: ErrorCategory.Notifications,
           proposal_id: proposalId,
           update_id: updateId,
-          event: commentEvent,
+          event_id: commentEvent.id,
         })
       }
     })
@@ -799,7 +812,7 @@ export class NotificationService {
           ErrorService.report('Error sending cliff ended notification to proposal contributors', {
             error: `${error}`,
             category: ErrorCategory.Notifications,
-            proposalsWithContributors,
+            proposalId: proposalWithContributors.id,
           })
         }
       })

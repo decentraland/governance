@@ -61,9 +61,11 @@ describe('linking a discord account to a dao address', () => {
   let posted: string
   let now: number
   let createDiscordConnection: jest.Mock
+  let reportSpy: jest.SpyInstance
 
   beforeEach(async () => {
     jest.clearAllMocks()
+    reportSpy = jest.spyOn(ErrorService, 'report').mockImplementation(() => undefined)
     jest.spyOn(DiscordService, 'deleteVerificationMessage').mockResolvedValue(undefined as never)
     jest.spyOn(DiscordService, 'sendDirectMessage').mockReturnValue(undefined as never)
     createDiscordConnection = UserModel.createDiscordConnection as jest.Mock
@@ -275,6 +277,13 @@ describe('linking a discord account to a dao address', () => {
     it('should keep the persisted Discord connection', () => {
       expect(createDiscordConnection).toHaveBeenCalledWith(signer.address, SIGNER_DISCORD_ID)
     })
+
+    // The message leads to the Discord account, so the report must not name the wallet next to it.
+    it('should report the message to clean up, without the wallet it belongs to', () => {
+      const call = reportSpy.mock.calls.find(([message]) => `${message}`.includes('Could not delete'))
+      expect(call?.[1]).toMatchObject({ messageId: 'v' })
+      expect(JSON.stringify(call)).not.toContain(signer.address)
+    })
   })
 
   describe('when enqueueing the confirmation message fails after linking', () => {
@@ -296,6 +305,12 @@ describe('linking a discord account to a dao address', () => {
 
     it('should keep the persisted Discord connection', () => {
       expect(createDiscordConnection).toHaveBeenCalledWith(signer.address, SIGNER_DISCORD_ID)
+    })
+
+    it('should report the wallet, without the Discord account it was linked to', () => {
+      const call = reportSpy.mock.calls.find(([message]) => `${message}`.includes('Could not enqueue'))
+      expect(call?.[1]).toMatchObject({ address: signer.address })
+      expect(JSON.stringify(call)).not.toContain(SIGNER_DISCORD_ID)
     })
   })
 })
