@@ -1,8 +1,10 @@
 import {
+  DEFAULT_TOKEN_DECIMALS,
   Vesting,
   VestingLog,
   VestingWithLogs,
   getInitialVestingStatus,
+  getTokenDecimals,
   getTokenSymbolFromAddress,
   getVestingDates,
   getVestingWithLogsFromAlchemy,
@@ -17,7 +19,7 @@ import Time from '../utils/date/Time'
 import { ErrorCategory } from '../utils/errorCategories'
 import logger from '../utils/logger'
 
-import CacheService, { TTL_1_HS } from './CacheService'
+import CacheService, { TTL_1_HS, TTL_24_HS } from './CacheService'
 import { ErrorService, serializeError } from './ErrorService'
 
 export const MAX_CONCURRENT_VESTING_FALLBACKS = 5
@@ -104,11 +106,38 @@ function getReleaseAmounts(vestingData: SubgraphVesting) {
   })
 }
 
+// The subgraph divides every amount by 10^18 and rounds it down, whatever the token. For a token with fewer decimals
+// (USDC and USDT have 6) that leaves 0, so its amounts can only be read from the contract.
+function hasSubgraphAmounts({ token }: Vesting) {
+  return getTokenDecimals(token) === DEFAULT_TOKEN_DECIMALS
+}
+
 function getReleased(vestingData: SubgraphVesting) {
   if (!isV1Vesting(vestingData)) {
     return Number(vestingData.released)
   }
   return vestingData.releaseLogs.reduce((released, releaseLog) => Math.max(released, Number(releaseLog.amount)), 0)
+}
+
+// Nothing is left to happen in it: it ended or was revoked, and everything it owed was released. One whose logs could
+// not be fetched does not count, so that they are asked for again.
+function isSettled({ status, released, releasable, logs }: VestingWithLogs) {
+  const hasEnded = status === VestingStatus.Finished || status === VestingStatus.Revoked
+  return hasEnded && releasable === 0 && (released === 0 || logs.length > 0)
+}
+
+// Reading a contract takes seconds, so the ones that are settled are not read again for a day.
+async function readContract(...args: Parameters<typeof getVestingWithLogsFromAlchemy>): Promise<VestingWithLogs> {
+  const cacheKey = `settled-vesting-${args[0]}`
+  const cached = CacheService.get<VestingWithLogs>(cacheKey)
+  if (cached) {
+    return cached
+  }
+  const vesting = await getVestingWithLogsFromAlchemy(...args)
+  if (isSettled(vesting)) {
+    CacheService.set(cacheKey, vesting, TTL_24_HS)
+  }
+  return vesting
 }
 
 export class VestingService {
@@ -141,9 +170,10 @@ export class VestingService {
       // One vesting that cannot be parsed fails the list: a list with a hole in it would show that project as
       // having no vesting.
       failure = 'parse'
-      const sortedVestings = vestingsData
-        .map((data) => this.parseSubgraphVesting(data))
-        .sort((a, b) => this.sortVestingsByDate(a, b))
+      const parsedVestings = vestingsData.map((data) => this.parseSubgraphVesting(data))
+      const sortedVestings = (await this.withContractAmounts(parsedVestings)).sort((a, b) =>
+        this.sortVestingsByDate(a, b)
+      )
       CacheService.set(ALL_VESTINGS_CACHE_KEY, sortedVestings, TTL_1_HS)
       lastAllVestings = { vestings: sortedVestings, fetchedAt: Date.now() }
       allVestingsFailure = undefined
@@ -188,18 +218,30 @@ export class VestingService {
 
     // Straight to the contract: the subgraph has just answered, or failed, for these addresses. Asking it again
     // one by one would repeat the same query, and during an outage report once per address.
-    const fallback: Array<VestingWithLogs | null> = []
-    for (let index = 0; index < missing.length; index += MAX_CONCURRENT_VESTING_FALLBACKS) {
-      const batch = missing.slice(index, index + MAX_CONCURRENT_VESTING_FALLBACKS)
-      const results = await Promise.all(
-        batch.map((address) => getVestingWithLogsFromAlchemy(address).catch(() => null))
-      )
-      fallback.push(...results)
-    }
-    const okFallback = fallback.filter((x): x is VestingWithLogs => x !== null)
+    const fallback = await this.readContracts(missing)
+    const fromSubgraph = await this.withContractAmounts(sg.map(this.parseSubgraphVesting))
+    return [...fromSubgraph, ...fallback].sort(this.sortVestingsByDate)
+  }
 
-    const parsedFromSubgraph = sg.map(this.parseSubgraphVesting)
-    return [...parsedFromSubgraph, ...okFallback].sort(this.sortVestingsByDate)
+  // Leaves out the contracts that cannot be read, which getVestingWithLogsFromAlchemy reports.
+  private static async readContracts(addresses: string[]): Promise<VestingWithLogs[]> {
+    const vestings: Array<VestingWithLogs | null> = []
+    for (let index = 0; index < addresses.length; index += MAX_CONCURRENT_VESTING_FALLBACKS) {
+      const batch = addresses.slice(index, index + MAX_CONCURRENT_VESTING_FALLBACKS)
+      const results = await Promise.all(batch.map((address) => readContract(address).catch(() => null)))
+      vestings.push(...results)
+    }
+    return vestings.filter((vesting): vesting is VestingWithLogs => vesting !== null)
+  }
+
+  // Swaps the vestings whose amounts the subgraph loses for what their contracts say. One whose contract cannot be
+  // read stays as the subgraph has it: its dates and status are still right, and dropping it would show its project
+  // as having no vesting.
+  private static async withContractAmounts(vestings: VestingWithLogs[]): Promise<VestingWithLogs[]> {
+    const withoutAmounts = vestings.filter((vesting) => !hasSubgraphAmounts(vesting))
+    const fromContracts = await this.readContracts(withoutAmounts.map(({ address }) => address))
+    const contractByAddress = new Map(fromContracts.map((vesting) => [vesting.address, vesting]))
+    return vestings.map((vesting) => contractByAddress.get(vesting.address) ?? vesting)
   }
 
   static async getVestingsWithRecentlyEndedCliffs(): Promise<VestingWithLogs[]> {
@@ -218,7 +260,17 @@ export class VestingService {
     }
 
     const fromSubgraph = await this.getVestingWithLogsFromSubgraph(vestingAddress, proposalId)
-    return fromSubgraph ?? (await getVestingWithLogsFromAlchemy(vestingAddress, proposalId, includeLogs))
+    if (fromSubgraph && hasSubgraphAmounts(fromSubgraph)) {
+      return fromSubgraph
+    }
+    try {
+      return await readContract(vestingAddress, proposalId, includeLogs)
+    } catch (error) {
+      if (fromSubgraph) {
+        return fromSubgraph
+      }
+      throw error
+    }
   }
 
   // Null tells the caller to read the contract instead. Only a failing subgraph is reported: a vesting it does not

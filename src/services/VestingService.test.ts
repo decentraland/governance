@@ -627,6 +627,88 @@ describe('VestingService', () => {
     })
   })
 
+  // The subgraph divides every amount by 10^18, which leaves 0 for USDC and its 6 decimals.
+  describe('when the subgraph loses the amounts of a USDC vesting', () => {
+    const usdcVesting = () =>
+      subgraphVesting({
+        version: 1,
+        linear: true,
+        start: String(now - 300 * DAY),
+        cliff: String(now - 290 * DAY),
+        token: '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48',
+        total: '240000',
+        releaseLogs: [{ timestamp: String(now - 10 * DAY), amount: '0' }] as never,
+      })
+    const contractVesting = (overrides = {}) =>
+      ({
+        address: VESTING_ADDRESS,
+        token: 'USDC',
+        status: VestingStatus.Finished,
+        total: 240_000,
+        released: 240_000,
+        releasable: 0,
+        logs: [{ topic: 'release', timestamp: '2024-07-26T20:23:11.000Z', amount: 240_000 }],
+        ...overrides,
+      } as never)
+    let fromContract: jest.SpyInstance
+
+    beforeEach(() => {
+      CacheService.flush()
+      resetVestingSubgraphState()
+      jest.spyOn(VestingsSubgraph, 'get').mockReturnValue({
+        getVesting: jest.fn().mockResolvedValue(usdcVesting()),
+        getVestings: jest.fn().mockResolvedValue([usdcVesting(), subgraphVesting({ id: OTHER_ADDRESS })]),
+      } as never)
+      fromContract = jest.spyOn(VestingData, 'getVestingWithLogsFromAlchemy').mockResolvedValue(contractVesting())
+    })
+
+    afterEach(() => {
+      CacheService.flush()
+      resetVestingSubgraphState()
+    })
+
+    const lookups: [string, () => Promise<VestingWithLogs[]>][] = [
+      ['getAllVestings', () => VestingService.getAllVestings()],
+      ['getVestings', () => VestingService.getVestings([VESTING_ADDRESS, OTHER_ADDRESS])],
+      ['getVestingWithLogs', async () => [await VestingService.getVestingWithLogs(VESTING_ADDRESS)]],
+    ]
+
+    it.each(lookups)('should take them from its contract in %s, and read no other contract', async (_name, lookup) => {
+      const usdc = (await lookup()).filter(({ address }) => address === VESTING_ADDRESS)
+      expect(usdc).toEqual([contractVesting()])
+      expect(fromContract.mock.calls.map(([address]) => address)).toEqual([VESTING_ADDRESS])
+    })
+
+    it.each(lookups)(
+      'should keep what the subgraph has in %s when the contract cannot be read',
+      async (_name, lookup) => {
+        fromContract.mockRejectedValue(new Error('timeout'))
+        const usdc = (await lookup()).filter(({ address }) => address === VESTING_ADDRESS)
+        expect(usdc).toEqual([expect.objectContaining({ status: VestingStatus.Finished, total: 240_000 })])
+      }
+    )
+
+    const readTwice = async () => {
+      await VestingService.getVestingWithLogs(VESTING_ADDRESS)
+      return await VestingService.getVestingWithLogs(VESTING_ADDRESS)
+    }
+
+    it('should not read the contract again once everything was released', async () => {
+      expect(await readTwice()).toEqual(contractVesting())
+      expect(fromContract).toHaveBeenCalledTimes(1)
+    })
+
+    it.each([
+      ['there are funds left to release', { released: 200_000, releasable: 40_000 }],
+      ['it is still running', { status: VestingStatus.InProgress }],
+      ['its logs could not be fetched', { logs: [] }],
+    ])('should read the contract again when %s', async (_name, overrides) => {
+      fromContract.mockResolvedValue(contractVesting(overrides))
+      await readTwice()
+      expect(fromContract).toHaveBeenCalledTimes(2)
+    })
+  })
+
   describe('VestingService.getVestingsWithRecentlyEndedCliffs', () => {
     describe('when the subgraph fails', () => {
       it('should throw, so the job reports it instead of notifying nobody', async () => {

@@ -26,6 +26,7 @@ jest.mock('ethers', () => {
 
 const VESTING_ADDRESS = '0x7a3abf8897f31b56f09c6f69d074a393a905c1ac'
 const MANA_ADDRESS = '0x0F5D2fB29fb7d3CFeE444a200298f468908cC942'
+const USDC_ADDRESS = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'
 const START = 1_582_070_400 // 2020-02-19
 const DURATION = 4 * 365 * 24 * 60 * 60
 const getContractLogsMock = getContractLogs as jest.MockedFunction<typeof getContractLogs>
@@ -213,6 +214,69 @@ describe('getVestingWithLogsFromAlchemy', () => {
     expect(amounts[0]).toBeCloseTo(33_935_318.72, 2)
     expect(amounts[amounts.length - 1]).toBeCloseTo(14_165_835.77, 2)
     expect(amounts.reduce((sum, amount) => sum + amount, 0)).toBeCloseTo(103_797_847.93, 2)
+  })
+
+  // USDC has 6 decimals. Read with 18, every amount of these vestings came out as 0.
+  describe('when the token has 6 decimals', () => {
+    const usdc = (amount: number) => `${amount}000000`
+    const usdcLog = (topic: string, timestamp: number, amount: number): ContractLog => ({
+      ...contractLog(topic, timestamp),
+      data: `0x${BigInt(usdc(amount)).toString(16)}`,
+    })
+
+    it('reads the amounts of a V1 contract and its logs in whole tokens', async () => {
+      mockV2CallsFailing()
+      mockV1Contract()
+      Object.assign(mockContracts.get(VESTING_ABI)!, {
+        released: jest.fn().mockResolvedValue(usdc(180_000)),
+        releasableAmount: jest.fn().mockResolvedValue(usdc(20_000)),
+        token: jest.fn().mockResolvedValue(USDC_ADDRESS),
+      })
+      mockContracts.set('token', { balanceOf: jest.fn().mockResolvedValue(usdc(60_000)) })
+      getContractLogsMock.mockResolvedValue([
+        usdcLog(v1Topics.RELEASE, START + 100, 100_000),
+        usdcLog(v1Topics.RELEASE, START + 200, 180_000),
+      ])
+
+      const vesting = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS)
+
+      expect(vesting).toEqual(
+        expect.objectContaining({
+          token: 'USDC',
+          released: 180_000,
+          releasable: 20_000,
+          vested: 200_000,
+          total: 240_000,
+        })
+      )
+      expect(vesting.logs.map(({ amount }) => amount)).toEqual([80_000, 100_000])
+    })
+
+    it('reads the amounts of a V2 contract, its periods and its logs in whole tokens', async () => {
+      mockV2Contract()
+      Object.assign(mockContracts.get(VESTING_V2_ABI)!, {
+        getIsLinear: jest.fn().mockResolvedValue(false),
+        getVestedPerPeriod: jest.fn().mockResolvedValue([usdc(40_000), usdc(60_000)]),
+        getReleased: jest.fn().mockResolvedValue(usdc(30_000)),
+        getReleasable: jest.fn().mockResolvedValue(usdc(10_000)),
+        getTotal: jest.fn().mockResolvedValue(usdc(100_000)),
+        getToken: jest.fn().mockResolvedValue(USDC_ADDRESS),
+      })
+      getContractLogsMock.mockResolvedValue([usdcLog(v2Topics.RELEASE, START + 100, 30_000)])
+
+      const vesting = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS)
+
+      expect(vesting).toEqual(
+        expect.objectContaining({
+          token: 'USDC',
+          vestedPerPeriod: [40_000, 60_000],
+          released: 30_000,
+          releasable: 10_000,
+          total: 100_000,
+        })
+      )
+      expect(vesting.logs.map(({ amount }) => amount)).toEqual([30_000])
+    })
   })
 
   it('returns the vesting without logs and reports the error when the logs cannot be fetched', async () => {
