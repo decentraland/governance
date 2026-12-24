@@ -1,4 +1,3 @@
-import { ChainId } from '@dcl/schemas'
 import { JsonRpcProvider } from '@ethersproject/providers'
 import { ethers } from 'ethers'
 
@@ -35,6 +34,9 @@ export type Vesting = {
 
 export type VestingWithLogs = Vesting & { logs: VestingLog[] }
 
+// `logsFetched` tells a vesting with no logs from one whose logs were not asked for, failed or took too long
+export type VestingContractRead = { vesting: VestingWithLogs; logsFetched: boolean }
+
 export function toISOString(seconds: number) {
   return new Date(seconds * 1000).toISOString()
 }
@@ -48,23 +50,23 @@ export function getVestingDates(contractStart: number, contractEndsTimestamp: nu
   }
 }
 
-function parseContractValue(value: unknown) {
-  return Math.round(Number(value) / 1e18)
+function toTokenAmount(value: unknown, decimals: number) {
+  return Number(value) / 10 ** decimals
+}
+
+function parseContractValue(value: unknown, decimals: number) {
+  return Math.round(toTokenAmount(value, decimals))
 }
 
 // A chunked scan can take minutes; it keeps running after the timeout and fills the cache for the next request
 export const LOGS_TIMEOUT_MS = 3_000
-
-function tokenAmount(wei: bigint) {
-  return Number(wei) / 1e18
-}
 
 function compareChainOrder(a: ContractLog, b: ContractLog) {
   return a.blockNumber - b.blockNumber || a.logIndex - b.logIndex
 }
 
 // A V1 contract emits `Released(released)` with the running total released so far, not the amount of that release
-function decodeVestingLogs(logs: ContractLog[], version: ContractVersion) {
+function decodeVestingLogs(logs: ContractLog[], version: ContractVersion, decimals: number) {
   const topics = TopicsByVersion[version]
   const logsData: VestingLog[] = []
   let releasedSoFar = BigInt(0)
@@ -89,7 +91,7 @@ function decodeVestingLogs(logs: ContractLog[], version: ContractVersion) {
           amount = total - releasedSoFar
           releasedSoFar = total
         }
-        logsData.push({ topic: topics.RELEASE, timestamp, amount: tokenAmount(amount) })
+        logsData.push({ topic: topics.RELEASE, timestamp, amount: toTokenAmount(amount, decimals) })
         break
       }
       default:
@@ -100,11 +102,12 @@ function decodeVestingLogs(logs: ContractLog[], version: ContractVersion) {
   return logsData
 }
 
+// Null when the logs could not be fetched in time, which is reported here
 async function getVestingContractLogs(
   vestingAddress: string,
   provider: JsonRpcProvider,
   proposalId?: string
-): Promise<ContractLog[]> {
+): Promise<ContractLog[] | null> {
   const scan = getContractLogs(provider, vestingAddress).catch((error) => {
     ErrorService.report('Unable to fetch vesting contract logs', {
       proposalId,
@@ -112,23 +115,23 @@ async function getVestingContractLogs(
       error: `${error}`,
       category: ErrorCategory.Vesting,
     })
-    return []
+    return null
   })
 
   let timeoutId: ReturnType<typeof setTimeout> | undefined
-  const timeout = new Promise<null>((resolve) => {
-    timeoutId = setTimeout(() => resolve(null), LOGS_TIMEOUT_MS)
+  const timeout = new Promise<'timeout'>((resolve) => {
+    timeoutId = setTimeout(() => resolve('timeout'), LOGS_TIMEOUT_MS)
   })
   try {
     const logs = await Promise.race([scan, timeout])
-    if (logs === null) {
+    if (logs === 'timeout') {
       ErrorService.report('Timed out fetching vesting contract logs, returning the vesting without logs', {
         proposalId,
         vestingAddress,
         timeoutMs: LOGS_TIMEOUT_MS,
         category: ErrorCategory.Vesting,
       })
-      return []
+      return null
     }
     return logs
   } finally {
@@ -165,13 +168,15 @@ async function getVestingContractDataV1(
     status = VestingStatus.Revoked
   }
 
-  const released = parseContractValue(await vestingContract.released())
-  const releasable = parseContractValue(await vestingContract.releasableAmount())
-
   const tokenContractAddress = await vestingContract.token()
-  const tokenContract = new ethers.Contract(tokenContractAddress, ERC20_ABI, provider)
-  const total = parseContractValue(await tokenContract.balanceOf(vestingAddress)) + released
   const token = getTokenSymbolFromAddress(tokenContractAddress.toLowerCase())
+  const decimals = getTokenDecimals(token)
+
+  const released = parseContractValue(await vestingContract.released(), decimals)
+  const releasable = parseContractValue(await vestingContract.releasableAmount(), decimals)
+
+  const tokenContract = new ethers.Contract(tokenContractAddress, ERC20_ABI, provider)
+  const total = parseContractValue(await tokenContract.balanceOf(vestingAddress), decimals) + released
 
   return {
     cliff: toISOString(contractCliff),
@@ -209,11 +214,17 @@ async function getVestingContractDataV2(
     finish_at = toISOString(contractEndsTimestamp)
   }
 
-  const vestedPerPeriod = ((await vestingContract.getVestedPerPeriod()) ?? []).map(parseContractValue)
+  const tokenContractAddress: string = (await vestingContract.getToken()).toLowerCase()
+  const token = getTokenSymbolFromAddress(tokenContractAddress)
+  const decimals = getTokenDecimals(token)
 
-  const released = parseContractValue(await vestingContract.getReleased())
-  const releasable = parseContractValue(await vestingContract.getReleasable())
-  const total = parseContractValue(await vestingContract.getTotal())
+  const vestedPerPeriod = ((await vestingContract.getVestedPerPeriod()) ?? []).map((amount: unknown) =>
+    parseContractValue(amount, decimals)
+  )
+
+  const released = parseContractValue(await vestingContract.getReleased(), decimals)
+  const releasable = parseContractValue(await vestingContract.getReleasable(), decimals)
+  const total = parseContractValue(await vestingContract.getTotal(), decimals)
 
   let status = getInitialVestingStatus(start_at, finish_at)
   const isRevoked = await vestingContract.getIsRevoked()
@@ -225,9 +236,6 @@ async function getVestingContractDataV2(
       status = VestingStatus.Paused
     }
   }
-
-  const tokenContractAddress: string = (await vestingContract.getToken()).toLowerCase()
-  const token = getTokenSymbolFromAddress(tokenContractAddress)
 
   return {
     cliff: toISOString(contractCliff),
@@ -252,8 +260,8 @@ export async function getVestingWithLogsFromAlchemy(
   vestingAddress: string,
   proposalId?: string | undefined,
   includeLogs = true
-) {
-  const provider = new ethers.providers.JsonRpcProvider(RpcService.getRpcUrl(ChainId.ETHEREUM_MAINNET))
+): Promise<VestingContractRead> {
+  const provider = RpcService.getMainnetProvider()
   let data: Omit<Vesting, 'logs' | 'address'>
   let version: ContractVersion
   try {
@@ -275,14 +283,19 @@ export async function getVestingWithLogsFromAlchemy(
     }
   }
 
-  const logs = includeLogs
-    ? decodeVestingLogs(await getVestingContractLogs(vestingAddress, provider, proposalId), version)
-    : []
+  const contractLogs = includeLogs ? await getVestingContractLogs(vestingAddress, provider, proposalId) : null
+  const logs = decodeVestingLogs(contractLogs ?? [], version, getTokenDecimals(data.token))
   return {
-    ...data,
-    logs: logs.sort(sortByTimestamp),
-    address: vestingAddress,
+    vesting: { ...data, logs: logs.sort(sortByTimestamp), address: vestingAddress },
+    logsFetched: contractLogs !== null,
   }
+}
+
+export const DEFAULT_TOKEN_DECIMALS = 18
+const TOKEN_DECIMALS: Record<string, number> = { USDC: 6, USDT: 6 }
+
+export function getTokenDecimals(symbol: string) {
+  return TOKEN_DECIMALS[symbol] ?? DEFAULT_TOKEN_DECIMALS
 }
 
 export function getTokenSymbolFromAddress(tokenAddress: string) {

@@ -26,6 +26,7 @@ jest.mock('ethers', () => {
 
 const VESTING_ADDRESS = '0x7a3abf8897f31b56f09c6f69d074a393a905c1ac'
 const MANA_ADDRESS = '0x0F5D2fB29fb7d3CFeE444a200298f468908cC942'
+const USDC_ADDRESS = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'
 const START = 1_582_070_400 // 2020-02-19
 const DURATION = 4 * 365 * 24 * 60 * 60
 const getContractLogsMock = getContractLogs as jest.MockedFunction<typeof getContractLogs>
@@ -130,7 +131,7 @@ describe('getVestingWithLogsFromAlchemy', () => {
     mockV2Contract()
     getContractLogsMock.mockResolvedValue(logs)
 
-    const vesting = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS)
+    const { vesting } = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS)
 
     expect(getContractLogsMock).toHaveBeenCalledTimes(1)
     expect(vesting).toEqual(
@@ -147,7 +148,7 @@ describe('getVestingWithLogsFromAlchemy', () => {
     mockV1Contract()
     getContractLogsMock.mockResolvedValue(logs)
 
-    const vesting = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS)
+    const { vesting } = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS)
 
     expect(getContractLogsMock).toHaveBeenCalledTimes(1)
     expect(vesting).toEqual(
@@ -181,7 +182,7 @@ describe('getVestingWithLogsFromAlchemy', () => {
       contractLog(v1Topics.RELEASE, START + 200, 250),
     ])
 
-    const vesting = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS)
+    const { vesting } = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS)
 
     expect(vesting.logs.map(({ amount }) => amount)).toEqual([0, 50, 150, 100])
   })
@@ -207,7 +208,7 @@ describe('getVestingWithLogsFromAlchemy', () => {
       }))
     )
 
-    const vesting = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS)
+    const { vesting } = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS)
     const amounts = vesting.logs.map(({ amount = 0 }) => amount)
 
     expect(amounts[0]).toBeCloseTo(33_935_318.72, 2)
@@ -215,14 +216,88 @@ describe('getVestingWithLogsFromAlchemy', () => {
     expect(amounts.reduce((sum, amount) => sum + amount, 0)).toBeCloseTo(103_797_847.93, 2)
   })
 
+  // USDC has 6 decimals. Read with 18, every amount of these vestings came out as 0.
+  describe('when the token has 6 decimals', () => {
+    const usdc = (amount: number) => `${amount}000000`
+    const usdcLog = (topic: string, timestamp: number, amount: number): ContractLog => ({
+      ...contractLog(topic, timestamp),
+      data: `0x${BigInt(usdc(amount)).toString(16)}`,
+    })
+
+    it('reads the amounts of a V1 contract and its logs in whole tokens', async () => {
+      mockV2CallsFailing()
+      mockV1Contract()
+      Object.assign(mockContracts.get(VESTING_ABI)!, {
+        released: jest.fn().mockResolvedValue(usdc(180_000)),
+        releasableAmount: jest.fn().mockResolvedValue(usdc(20_000)),
+        token: jest.fn().mockResolvedValue(USDC_ADDRESS),
+      })
+      mockContracts.set('token', { balanceOf: jest.fn().mockResolvedValue(usdc(60_000)) })
+      getContractLogsMock.mockResolvedValue([
+        usdcLog(v1Topics.RELEASE, START + 100, 100_000),
+        usdcLog(v1Topics.RELEASE, START + 200, 180_000),
+      ])
+
+      const { vesting } = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS)
+
+      expect(vesting).toEqual(
+        expect.objectContaining({
+          token: 'USDC',
+          released: 180_000,
+          releasable: 20_000,
+          vested: 200_000,
+          total: 240_000,
+        })
+      )
+      expect(vesting.logs.map(({ amount }) => amount)).toEqual([80_000, 100_000])
+    })
+
+    it('reads the amounts of a V2 contract, its periods and its logs in whole tokens', async () => {
+      mockV2Contract()
+      Object.assign(mockContracts.get(VESTING_V2_ABI)!, {
+        getIsLinear: jest.fn().mockResolvedValue(false),
+        getVestedPerPeriod: jest.fn().mockResolvedValue([usdc(40_000), usdc(60_000)]),
+        getReleased: jest.fn().mockResolvedValue(usdc(30_000)),
+        getReleasable: jest.fn().mockResolvedValue(usdc(10_000)),
+        getTotal: jest.fn().mockResolvedValue(usdc(100_000)),
+        getToken: jest.fn().mockResolvedValue(USDC_ADDRESS),
+      })
+      getContractLogsMock.mockResolvedValue([usdcLog(v2Topics.RELEASE, START + 100, 30_000)])
+
+      const { vesting } = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS)
+
+      expect(vesting).toEqual(
+        expect.objectContaining({
+          token: 'USDC',
+          vestedPerPeriod: [40_000, 60_000],
+          released: 30_000,
+          releasable: 10_000,
+          total: 100_000,
+        })
+      )
+      expect(vesting.logs.map(({ amount }) => amount)).toEqual([30_000])
+    })
+  })
+
+  it('tells a contract that has no logs from one whose logs are missing', async () => {
+    mockV2Contract()
+    getContractLogsMock.mockResolvedValue([])
+
+    const { vesting, logsFetched } = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS)
+
+    expect(vesting.logs).toEqual([])
+    expect(logsFetched).toBe(true)
+  })
+
   it('returns the vesting without logs and reports the error when the logs cannot be fetched', async () => {
     mockV2CallsFailing()
     mockV1Contract()
     getContractLogsMock.mockRejectedValue(new Error('range 20000 exceeds limit of 10000'))
 
-    const vesting = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS, 'proposal-id')
+    const { vesting, logsFetched } = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS, 'proposal-id')
 
     expect(vesting).toEqual(expect.objectContaining({ released: 300, logs: [] }))
+    expect(logsFetched).toBe(false)
     expect(reportSpy).toHaveBeenCalledTimes(1)
     expect(reportSpy).toHaveBeenCalledWith(
       'Unable to fetch vesting contract logs',
@@ -238,10 +313,11 @@ describe('getVestingWithLogsFromAlchemy', () => {
 
     const vestingPromise = getVestingWithLogsFromAlchemy(VESTING_ADDRESS)
     await jest.advanceTimersByTimeAsync(LOGS_TIMEOUT_MS)
-    const vesting = await vestingPromise
+    const { vesting, logsFetched } = await vestingPromise
     resolveLogs(logs)
 
     expect(vesting).toEqual(expect.objectContaining({ released: 300, logs: [] }))
+    expect(logsFetched).toBe(false)
     expect(reportSpy).toHaveBeenCalledWith(
       'Timed out fetching vesting contract logs, returning the vesting without logs',
       expect.objectContaining({ vestingAddress: VESTING_ADDRESS, category: ErrorCategory.Vesting })
@@ -257,7 +333,7 @@ describe('getVestingWithLogsFromAlchemy', () => {
 
     const vestingPromise = getVestingWithLogsFromAlchemy(VESTING_ADDRESS)
     await jest.advanceTimersByTimeAsync(LOGS_TIMEOUT_MS)
-    expect((await vestingPromise).logs).toEqual([])
+    expect((await vestingPromise).vesting.logs).toEqual([])
 
     rejectLogs(new Error('missing response'))
     await jest.advanceTimersByTimeAsync(0)
@@ -267,9 +343,10 @@ describe('getVestingWithLogsFromAlchemy', () => {
   it('skips the logs when they are not wanted', async () => {
     mockV2Contract()
 
-    const vesting = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS, undefined, false)
+    const { vesting, logsFetched } = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS, undefined, false)
 
     expect(getContractLogsMock).not.toHaveBeenCalled()
+    expect(logsFetched).toBe(false)
     expect(vesting).toEqual(expect.objectContaining({ released: 300, total: 1000, logs: [] }))
   })
 

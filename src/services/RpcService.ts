@@ -26,6 +26,18 @@ export default class RpcService {
   }
 
   /**
+   * Provider for Ethereum mainnet, where the vestings are whatever network this deployment runs on. As the network
+   * is given up front, ethers does not ask for it again before every call, and a call that hangs fails after
+   * ENVIRONMENT_RPC_TIMEOUT_MS instead of 120 s.
+   */
+  public static getMainnetProvider() {
+    return new StaticJsonRpcProvider(
+      { url: this.getRpcUrl(ChainId.ETHEREUM_MAINNET), timeout: ENVIRONMENT_RPC_TIMEOUT_MS },
+      ChainId.ETHEREUM_MAINNET
+    )
+  }
+
+  /**
    * Provider for the Ethereum network this deployment runs on (GATSBY_DEFAULT_CHAIN_ID), for request
    * paths such as webhooks. The network is given up front, so no eth_chainId/net_version detection
    * call is made, and each request fails fast instead of using ethers' defaults (120 s timeout and up
