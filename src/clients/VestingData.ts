@@ -1,4 +1,3 @@
-import { ChainId } from '@dcl/schemas'
 import { JsonRpcProvider } from '@ethersproject/providers'
 import { ethers } from 'ethers'
 
@@ -34,6 +33,9 @@ export type Vesting = {
 }
 
 export type VestingWithLogs = Vesting & { logs: VestingLog[] }
+
+// `logsFetched` tells a vesting with no logs from one whose logs were not asked for, failed or took too long
+export type VestingContractRead = { vesting: VestingWithLogs; logsFetched: boolean }
 
 export function toISOString(seconds: number) {
   return new Date(seconds * 1000).toISOString()
@@ -100,11 +102,12 @@ function decodeVestingLogs(logs: ContractLog[], version: ContractVersion, decima
   return logsData
 }
 
+// Null when the logs could not be fetched in time, which is reported here
 async function getVestingContractLogs(
   vestingAddress: string,
   provider: JsonRpcProvider,
   proposalId?: string
-): Promise<ContractLog[]> {
+): Promise<ContractLog[] | null> {
   const scan = getContractLogs(provider, vestingAddress).catch((error) => {
     ErrorService.report('Unable to fetch vesting contract logs', {
       proposalId,
@@ -112,23 +115,23 @@ async function getVestingContractLogs(
       error: `${error}`,
       category: ErrorCategory.Vesting,
     })
-    return []
+    return null
   })
 
   let timeoutId: ReturnType<typeof setTimeout> | undefined
-  const timeout = new Promise<null>((resolve) => {
-    timeoutId = setTimeout(() => resolve(null), LOGS_TIMEOUT_MS)
+  const timeout = new Promise<'timeout'>((resolve) => {
+    timeoutId = setTimeout(() => resolve('timeout'), LOGS_TIMEOUT_MS)
   })
   try {
     const logs = await Promise.race([scan, timeout])
-    if (logs === null) {
+    if (logs === 'timeout') {
       ErrorService.report('Timed out fetching vesting contract logs, returning the vesting without logs', {
         proposalId,
         vestingAddress,
         timeoutMs: LOGS_TIMEOUT_MS,
         category: ErrorCategory.Vesting,
       })
-      return []
+      return null
     }
     return logs
   } finally {
@@ -257,8 +260,8 @@ export async function getVestingWithLogsFromAlchemy(
   vestingAddress: string,
   proposalId?: string | undefined,
   includeLogs = true
-) {
-  const provider = new ethers.providers.JsonRpcProvider(RpcService.getRpcUrl(ChainId.ETHEREUM_MAINNET))
+): Promise<VestingContractRead> {
+  const provider = RpcService.getMainnetProvider()
   let data: Omit<Vesting, 'logs' | 'address'>
   let version: ContractVersion
   try {
@@ -280,17 +283,11 @@ export async function getVestingWithLogsFromAlchemy(
     }
   }
 
-  const logs = includeLogs
-    ? decodeVestingLogs(
-        await getVestingContractLogs(vestingAddress, provider, proposalId),
-        version,
-        getTokenDecimals(data.token)
-      )
-    : []
+  const contractLogs = includeLogs ? await getVestingContractLogs(vestingAddress, provider, proposalId) : null
+  const logs = decodeVestingLogs(contractLogs ?? [], version, getTokenDecimals(data.token))
   return {
-    ...data,
-    logs: logs.sort(sortByTimestamp),
-    address: vestingAddress,
+    vesting: { ...data, logs: logs.sort(sortByTimestamp), address: vestingAddress },
+    logsFetched: contractLogs !== null,
   }
 }
 

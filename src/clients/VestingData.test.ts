@@ -131,7 +131,7 @@ describe('getVestingWithLogsFromAlchemy', () => {
     mockV2Contract()
     getContractLogsMock.mockResolvedValue(logs)
 
-    const vesting = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS)
+    const { vesting } = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS)
 
     expect(getContractLogsMock).toHaveBeenCalledTimes(1)
     expect(vesting).toEqual(
@@ -148,7 +148,7 @@ describe('getVestingWithLogsFromAlchemy', () => {
     mockV1Contract()
     getContractLogsMock.mockResolvedValue(logs)
 
-    const vesting = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS)
+    const { vesting } = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS)
 
     expect(getContractLogsMock).toHaveBeenCalledTimes(1)
     expect(vesting).toEqual(
@@ -182,7 +182,7 @@ describe('getVestingWithLogsFromAlchemy', () => {
       contractLog(v1Topics.RELEASE, START + 200, 250),
     ])
 
-    const vesting = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS)
+    const { vesting } = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS)
 
     expect(vesting.logs.map(({ amount }) => amount)).toEqual([0, 50, 150, 100])
   })
@@ -208,7 +208,7 @@ describe('getVestingWithLogsFromAlchemy', () => {
       }))
     )
 
-    const vesting = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS)
+    const { vesting } = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS)
     const amounts = vesting.logs.map(({ amount = 0 }) => amount)
 
     expect(amounts[0]).toBeCloseTo(33_935_318.72, 2)
@@ -238,7 +238,7 @@ describe('getVestingWithLogsFromAlchemy', () => {
         usdcLog(v1Topics.RELEASE, START + 200, 180_000),
       ])
 
-      const vesting = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS)
+      const { vesting } = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS)
 
       expect(vesting).toEqual(
         expect.objectContaining({
@@ -264,7 +264,7 @@ describe('getVestingWithLogsFromAlchemy', () => {
       })
       getContractLogsMock.mockResolvedValue([usdcLog(v2Topics.RELEASE, START + 100, 30_000)])
 
-      const vesting = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS)
+      const { vesting } = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS)
 
       expect(vesting).toEqual(
         expect.objectContaining({
@@ -279,14 +279,25 @@ describe('getVestingWithLogsFromAlchemy', () => {
     })
   })
 
+  it('tells a contract that has no logs from one whose logs are missing', async () => {
+    mockV2Contract()
+    getContractLogsMock.mockResolvedValue([])
+
+    const { vesting, logsFetched } = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS)
+
+    expect(vesting.logs).toEqual([])
+    expect(logsFetched).toBe(true)
+  })
+
   it('returns the vesting without logs and reports the error when the logs cannot be fetched', async () => {
     mockV2CallsFailing()
     mockV1Contract()
     getContractLogsMock.mockRejectedValue(new Error('range 20000 exceeds limit of 10000'))
 
-    const vesting = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS, 'proposal-id')
+    const { vesting, logsFetched } = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS, 'proposal-id')
 
     expect(vesting).toEqual(expect.objectContaining({ released: 300, logs: [] }))
+    expect(logsFetched).toBe(false)
     expect(reportSpy).toHaveBeenCalledTimes(1)
     expect(reportSpy).toHaveBeenCalledWith(
       'Unable to fetch vesting contract logs',
@@ -302,10 +313,11 @@ describe('getVestingWithLogsFromAlchemy', () => {
 
     const vestingPromise = getVestingWithLogsFromAlchemy(VESTING_ADDRESS)
     await jest.advanceTimersByTimeAsync(LOGS_TIMEOUT_MS)
-    const vesting = await vestingPromise
+    const { vesting, logsFetched } = await vestingPromise
     resolveLogs(logs)
 
     expect(vesting).toEqual(expect.objectContaining({ released: 300, logs: [] }))
+    expect(logsFetched).toBe(false)
     expect(reportSpy).toHaveBeenCalledWith(
       'Timed out fetching vesting contract logs, returning the vesting without logs',
       expect.objectContaining({ vestingAddress: VESTING_ADDRESS, category: ErrorCategory.Vesting })
@@ -321,7 +333,7 @@ describe('getVestingWithLogsFromAlchemy', () => {
 
     const vestingPromise = getVestingWithLogsFromAlchemy(VESTING_ADDRESS)
     await jest.advanceTimersByTimeAsync(LOGS_TIMEOUT_MS)
-    expect((await vestingPromise).logs).toEqual([])
+    expect((await vestingPromise).vesting.logs).toEqual([])
 
     rejectLogs(new Error('missing response'))
     await jest.advanceTimersByTimeAsync(0)
@@ -331,9 +343,10 @@ describe('getVestingWithLogsFromAlchemy', () => {
   it('skips the logs when they are not wanted', async () => {
     mockV2Contract()
 
-    const vesting = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS, undefined, false)
+    const { vesting, logsFetched } = await getVestingWithLogsFromAlchemy(VESTING_ADDRESS, undefined, false)
 
     expect(getContractLogsMock).not.toHaveBeenCalled()
+    expect(logsFetched).toBe(false)
     expect(vesting).toEqual(expect.objectContaining({ released: 300, total: 1000, logs: [] }))
   })
 

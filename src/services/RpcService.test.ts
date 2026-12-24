@@ -68,3 +68,12 @@ describe('RpcService.getEnvironmentProvider', () => {
     })
   })
 })
+
+// The vestings are on mainnet, whatever network the deployment runs on.
+describe('RpcService.getMainnetProvider', () => {
+  it('should bound each request and know its network up front', () => {
+    const provider = RpcService.getMainnetProvider()
+    expect(provider.connection).toMatchObject({ url: RpcService.getRpcUrl(1), timeout: ENVIRONMENT_RPC_TIMEOUT_MS })
+    expect(provider.network.chainId).toBe(1)
+  })
+})
