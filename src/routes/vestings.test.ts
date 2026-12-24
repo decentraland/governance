@@ -152,7 +152,11 @@ describe('the vesting routes', () => {
       })
 
       it('should query for it without requiring authentication', () => {
-        expect(getVestingWithLogs).toHaveBeenCalledWith(ADDRESS)
+        expect(getVestingWithLogs).toHaveBeenCalledWith(ADDRESS, undefined, expect.anything())
+      })
+
+      it('should accept an older read, as it is only shown', () => {
+        expect(getVestingWithLogs).toHaveBeenCalledWith(ADDRESS, undefined, { allowStale: true })
       })
     })
   })

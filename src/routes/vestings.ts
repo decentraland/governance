@@ -28,5 +28,5 @@ async function getVestings(req: Request<unknown, unknown, { addresses: string[] 
 
 async function getVesting(req: Request<{ address: string }>) {
   const address = validateAddress(req.params.address)
-  return await VestingService.getVestingWithLogs(address)
+  return await VestingService.getVestingWithLogs(address, undefined, { allowStale: true })
 }
