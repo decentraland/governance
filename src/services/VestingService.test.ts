@@ -786,6 +786,12 @@ describe('VestingService', () => {
       expect(fromContract).toHaveBeenCalledTimes(MAX_CONCURRENT_VESTING_FALLBACKS)
     })
 
+    it('should read it before the vestings that the subgraph does not have', async () => {
+      const missing = '0x5555555555555555555555555555555555555555'
+      await VestingService.getVestings([missing, VESTING_ADDRESS])
+      expect(fromContract.mock.calls.map(([address]) => address)).toEqual([VESTING_ADDRESS, missing])
+    })
+
     it('should load the list again after five minutes, not an hour, when a contract could not be read', async () => {
       fromContract.mockRejectedValueOnce(new Error('timeout'))
       expect(pick(await VestingService.getAllVestings())?.released).toBe(0)
@@ -886,6 +892,36 @@ describe('VestingService', () => {
           `Unable to read the vesting contract at ${VESTING_ADDRESS}`
         )
       })
+    })
+
+    it('should log that the logs are missing when the last read was made without them', async () => {
+      fromContract.mockReset().mockResolvedValueOnce(contractRead(vesting, false))
+      fromContract.mockRejectedValue(new Error('timeout'))
+      await VestingService.getVestingWithLogs(VESTING_ADDRESS, undefined, { includeLogs: false })
+      expect(await VestingService.getVestings([VESTING_ADDRESS])).toEqual([vesting])
+      expect(logger.warn).toHaveBeenCalledWith('Using the last read of vesting contracts, which is missing logs', {
+        addresses: [VESTING_ADDRESS],
+      })
+    })
+
+    it('should read first the contracts that were never read, so that retries get to all of them', async () => {
+      const addresses = Array.from(
+        { length: 3 * MAX_CONCURRENT_VESTING_FALLBACKS },
+        (_, index) => `0x${String(index).padStart(40, '0')}`
+      )
+      jest.useFakeTimers()
+      // One batch fits before the deadline, and the next one finishes after it. The third is left for the retry.
+      fromContract.mockReset().mockImplementation(async (address) => {
+        await new Promise((resolve) => setTimeout(resolve, 0.6 * CONTRACT_READS_TIMEOUT_MS))
+        return contractRead({ ...vesting, address })
+      })
+      const lookup = async () => {
+        const answer = VestingService.getVestings(addresses)
+        await jest.advanceTimersByTimeAsync(2 * CONTRACT_READS_TIMEOUT_MS)
+        return (await answer).length
+      }
+      expect(await lookup()).toBe(MAX_CONCURRENT_VESTING_FALLBACKS)
+      expect(await lookup()).toBe(addresses.length)
     })
 
     it('should throw when the contract was never read, even if an old read is accepted', async () => {

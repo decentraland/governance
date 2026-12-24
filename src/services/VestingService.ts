@@ -170,13 +170,16 @@ async function readContracts(
   addresses: string[],
   ...options: [proposalId?: string, includeLogs?: boolean]
 ): Promise<Map<string, ContractAnswer>> {
+  // The ones never read go first: they have nothing to fall back on if time runs out, and a retry gets to the rest
+  const neverRead = addresses.filter((address) => !getLastContractRead(address))
+  const pending = [...new Set([...neverRead, ...addresses])]
   const read = new Map<string, VestingContractRead>()
   let timedOut = false
 
   const readAll = async () => {
     // Past the deadline no other batch starts. The one in flight finishes, and the next request finds it cached.
-    for (let index = 0; index < addresses.length && !timedOut; index += MAX_CONCURRENT_VESTING_FALLBACKS) {
-      const batch = addresses.slice(index, index + MAX_CONCURRENT_VESTING_FALLBACKS)
+    for (let index = 0; index < pending.length && !timedOut; index += MAX_CONCURRENT_VESTING_FALLBACKS) {
+      const batch = pending.slice(index, index + MAX_CONCURRENT_VESTING_FALLBACKS)
       await Promise.all(
         batch.map((address) =>
           readContract(address, ...options).then(
@@ -213,6 +216,15 @@ async function readContracts(
       answers.set(address, { ...answer, fresh: !!contractRead })
     }
   })
+
+  const [, includeLogs = true] = options
+  const withoutLogs = addresses.filter((address) => {
+    const answer = answers.get(address)
+    return includeLogs && answer && !answer.fresh && !answer.logsFetched
+  })
+  if (withoutLogs.length > 0) {
+    logger.warn('Using the last read of vesting contracts, which is missing logs', { addresses: withoutLogs })
+  }
   return answers
 }
 
@@ -334,7 +346,7 @@ export class VestingService {
     // Straight to the contract: the subgraph has just answered, or failed, for these addresses. Asking it again
     // one by one would repeat the same query, and during an outage report once per address.
     const fromSubgraph = sg.map(this.parseSubgraphVesting)
-    const contracts = await readContracts([...missing, ...getAddressesWithoutAmounts(fromSubgraph)])
+    const contracts = await readContracts([...getAddressesWithoutAmounts(fromSubgraph), ...missing])
     return [
       ...fromSubgraph.map((vesting) => withContractAmounts(vesting, contracts)),
       ...missing.flatMap((address) => contracts.get(address)?.vesting ?? []),
