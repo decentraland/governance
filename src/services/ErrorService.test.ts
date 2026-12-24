@@ -461,6 +461,17 @@ describe('ErrorService.report', () => {
       expect(error).not.toContain('jane')
     })
 
+    // With no space to back up to, the cut would leave "jane.doe@gmail.c", which no longer looks like an address.
+    it('should not leave half of an email address when the cut lands in a long unbroken run', () => {
+      const padding = 'x'.repeat(MAX_TEXT_LENGTH - 30)
+      ErrorService.report('Error subscribing to newsletter', {
+        error: `${'{"padding":"'}${padding}","to":"jane.doe@gmail.com","more":"${'y'.repeat(900)}"}`,
+      })
+      const { error } = loggerError.mock.calls[0][1]
+      expect(error).not.toContain('jane')
+      expect(error).toMatch(/… \[\d+ more characters\]$/)
+    })
+
     it('should cut the reported message as well', () => {
       ErrorService.report('x'.repeat(50_000))
       expect(rollbarError.mock.calls[0][0].length).toBeLessThan(MAX_TEXT_LENGTH + 50)

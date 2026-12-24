@@ -183,12 +183,23 @@ describe('redactSecrets', () => {
     })
   })
 
+  describe('when an email address sits in a URL-encoded url', () => {
+    it('should blank it, though its separators are encoded too', () => {
+      expect(
+        redactSecrets(
+          'next=https%3A%2F%2Fgovernance.decentraland.org%2Fprofile%3Faddress%3D0xabc%26email%3Djane%40example.com'
+        )
+      ).toBe('next=https%3A%2F%2Fgovernance.decentraland.org%2Fprofile%3Faddress%3D0xabc%26email%3D<redacted email>')
+    })
+  })
+
   // The pattern has to stay linear: this text reaches it from a public endpoint, and from errors quoting calldata.
   describe.each([
     ['a long run of hex, like calldata', `0x${'ab12'.repeat(50_000)}`],
     ['a long run of letters ending in an "@"', `${'a'.repeat(200_000)}@`],
     ['a long run of labels after an "@"', `a@${'a-'.repeat(100_000)}`],
     ['many short words with an "@" each', 'a@b '.repeat(50_000)],
+    ['a long run of URL-encoded characters', '%41'.repeat(70_000)],
   ])('when the text is %s', (_name, text) => {
     it('should be done in well under a second', () => {
       const start = Date.now()
