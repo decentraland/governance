@@ -1,5 +1,5 @@
 import * as VestingData from '../clients/VestingData'
-import { VestingWithLogs } from '../clients/VestingData'
+import { VestingWithLogs, toISOString } from '../clients/VestingData'
 import { SubgraphVesting } from '../clients/VestingSubgraphTypes'
 import { VestingsSubgraph } from '../clients/VestingsSubgraph'
 import { VestingStatus } from '../entities/Grant/types'
@@ -12,7 +12,7 @@ import { ErrorService } from './ErrorService'
 import {
   ALL_VESTINGS_MAX_STALE_AGE,
   ALL_VESTINGS_RETRY_AFTER,
-  CONTRACT_AMOUNTS_TIMEOUT_MS,
+  CONTRACT_READS_TIMEOUT_MS,
   MAX_CONCURRENT_VESTING_FALLBACKS,
   SUBGRAPH_LIST_FAILURE_REPORT_INTERVAL,
   VestingService,
@@ -637,8 +637,8 @@ describe('VestingService', () => {
 
   // The subgraph divides every amount by 10^18, which leaves 0 for USDC and its 6 decimals.
   describe('when the subgraph loses the amounts of a USDC vesting', () => {
-    const RELEASED_AT = new Date((now - 10 * DAY) * 1000).toISOString()
-    const usdcVesting = () =>
+    const RELEASED_AT = toISOString(now - 10 * DAY)
+    const usdcVesting = (overrides: Partial<SubgraphVesting> = {}) =>
       subgraphVesting({
         version: 1,
         linear: true,
@@ -647,7 +647,13 @@ describe('VestingService', () => {
         token: '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48',
         total: '240000',
         releaseLogs: [{ timestamp: String(now - 10 * DAY), amount: '0' }] as never,
+        ...overrides,
       })
+    const mockSubgraph = (vesting: SubgraphVesting) =>
+      jest.spyOn(VestingsSubgraph, 'get').mockReturnValue({
+        getVesting: jest.fn().mockResolvedValue(vesting),
+        getVestings: jest.fn().mockResolvedValue([vesting, subgraphVesting({ id: OTHER_ADDRESS })]),
+      } as never)
     const releaseLog = { topic: TopicsByVersion[ContractVersion.V1].RELEASE, timestamp: RELEASED_AT, amount: 240_000 }
     const contractVesting = (overrides: Partial<VestingWithLogs> = {}) =>
       ({
@@ -665,10 +671,7 @@ describe('VestingService', () => {
 
     beforeEach(() => {
       resetVestingSubgraphState()
-      jest.spyOn(VestingsSubgraph, 'get').mockReturnValue({
-        getVesting: jest.fn().mockResolvedValue(usdcVesting()),
-        getVestings: jest.fn().mockResolvedValue([usdcVesting(), subgraphVesting({ id: OTHER_ADDRESS })]),
-      } as never)
+      mockSubgraph(usdcVesting())
       report = jest.spyOn(ErrorService, 'report').mockImplementation(() => undefined)
       fromContract = jest
         .spyOn(VestingData, 'getVestingWithLogsFromAlchemy')
@@ -709,18 +712,49 @@ describe('VestingService', () => {
         await lookup()
         later(25 * Time.Hour)
         fromContract.mockRejectedValue(new Error('timeout'))
-        expect(await lookup()).toEqual(contractVesting())
+        expect(await lookup()).toMatchObject(contractVesting())
         expect(fromContract).toHaveBeenCalledTimes(2)
+      })
+
+      it('should take the status from the subgraph when the contract cannot be read again', async () => {
+        fromContract.mockResolvedValueOnce(contractRead(contractVesting({ status: VestingStatus.InProgress })))
+        expect((await lookup())?.status).toBe(VestingStatus.InProgress)
+        later(2 * Time.Hour)
+        mockSubgraph(usdcVesting({ revoked: true }))
+        fromContract.mockRejectedValue(new Error('timeout'))
+        expect(await lookup()).toMatchObject(contractVesting({ status: VestingStatus.Revoked }))
+      })
+
+      it('should add the releases that only the subgraph has to the logs it had', async () => {
+        const olderLog = { ...releaseLog, timestamp: toISOString(now - 20 * DAY), amount: 100_000 }
+        const older = contractVesting({ released: 100_000, releasable: 140_000, logs: [olderLog] })
+        fromContract.mockResolvedValueOnce(contractRead(older))
+        mockSubgraph(usdcVesting({ releaseLogs: [{ timestamp: String(now - 20 * DAY), amount: '0' }] as never }))
+        expect((await lookup())?.logs).toEqual([olderLog])
+
+        later(2 * Time.Hour)
+        mockSubgraph(
+          usdcVesting({
+            releaseLogs: [
+              { timestamp: String(now - 20 * DAY), amount: '0' },
+              { timestamp: String(now - 10 * DAY), amount: '0' },
+            ] as never,
+          })
+        )
+        fromContract.mockResolvedValue(contractRead(contractVesting({ logs: [] }), false))
+        expect(await lookup()).toEqual(
+          contractVesting({ logs: [{ topic: releaseLog.topic, timestamp: RELEASED_AT }, olderLog] })
+        )
       })
 
       it('should stop waiting for a contract read that hangs', async () => {
         jest.useFakeTimers()
         fromContract.mockReturnValue(new Promise(() => undefined))
         const answer = lookup()
-        await jest.advanceTimersByTimeAsync(CONTRACT_AMOUNTS_TIMEOUT_MS)
+        await jest.advanceTimersByTimeAsync(CONTRACT_READS_TIMEOUT_MS)
         expect(await answer).toMatchObject({ address: VESTING_ADDRESS, total: 240_000 })
         expect(report).toHaveBeenCalledWith(
-          'Timed out reading vesting contracts for their amounts',
+          'Timed out reading vesting contracts',
           expect.objectContaining({ unread: [VESTING_ADDRESS] })
         )
         expect(jest.getTimerCount()).toBe(0)
@@ -744,7 +778,7 @@ describe('VestingService', () => {
       fromContract.mockImplementation((address) => reads.then(() => contractRead(contractVesting({ address }))))
 
       const answer = VestingService.getAllVestings()
-      await jest.advanceTimersByTimeAsync(CONTRACT_AMOUNTS_TIMEOUT_MS)
+      await jest.advanceTimersByTimeAsync(CONTRACT_READS_TIMEOUT_MS)
       expect(await answer).toHaveLength(vestings.length)
       finishReads()
       await jest.advanceTimersByTimeAsync(0)
@@ -757,6 +791,13 @@ describe('VestingService', () => {
       expect(pick(await VestingService.getAllVestings())?.released).toBe(0)
       later(5 * Time.Minute + Time.Second)
       expect(pick(await VestingService.getAllVestings())?.released).toBe(240_000)
+    })
+
+    it('should load the list again after five minutes, not an hour, when the contract logs were missing', async () => {
+      fromContract.mockResolvedValueOnce(contractRead(contractVesting({ logs: [] }), false))
+      expect(pick(await VestingService.getAllVestings())?.logs[0]).not.toHaveProperty('amount')
+      later(5 * Time.Minute + Time.Second)
+      expect(pick(await VestingService.getAllVestings())?.logs).toEqual([releaseLog])
     })
 
     describe('and it is looked up again', () => {
@@ -793,6 +834,81 @@ describe('VestingService', () => {
         expect((await lookUp()).logs).toEqual([releaseLog])
         expect(fromContract).toHaveBeenCalledTimes(2)
       })
+    })
+  })
+
+  describe('when neither the subgraph nor the contract can be read', () => {
+    const vesting = {
+      address: VESTING_ADDRESS,
+      status: VestingStatus.InProgress,
+      released: 100,
+      releasable: 50,
+      logs: [],
+    } as Partial<VestingWithLogs> as VestingWithLogs
+    let fromContract: jest.SpyInstance
+    let report: jest.SpyInstance
+
+    beforeEach(() => {
+      resetVestingSubgraphState()
+      const fail = jest.fn().mockRejectedValue(new Error('GraphQL request failed with status 503'))
+      jest.spyOn(VestingsSubgraph, 'get').mockReturnValue({ getVesting: fail, getVestings: fail } as never)
+      report = jest.spyOn(ErrorService, 'report').mockImplementation(() => undefined)
+      jest.spyOn(logger, 'warn').mockImplementation(() => undefined)
+      fromContract = jest
+        .spyOn(VestingData, 'getVestingWithLogsFromAlchemy')
+        .mockResolvedValueOnce(contractRead(vesting))
+        .mockRejectedValue(new Error('timeout'))
+    })
+
+    afterEach(() => {
+      jest.useRealTimers()
+      resetVestingSubgraphState()
+    })
+
+    describe('and the contract was read before', () => {
+      beforeEach(async () => {
+        await VestingService.getVestingWithLogs(VESTING_ADDRESS)
+      })
+
+      it('should answer a lookup of several as they were last read, without the ones that never were', async () => {
+        expect(await VestingService.getVestings([VESTING_ADDRESS, OTHER_ADDRESS])).toEqual([vesting])
+      })
+
+      it('should answer a lookup of one as it was last read when that is accepted', async () => {
+        expect(await VestingService.getVestingWithLogs(VESTING_ADDRESS, undefined, { allowStale: true })).toEqual(
+          vesting
+        )
+      })
+
+      // The status of a project is saved from this lookup.
+      it('should throw by default rather than answer with a status that can be out of date', async () => {
+        await expect(VestingService.getVestingWithLogs(VESTING_ADDRESS)).rejects.toThrow(
+          `Unable to read the vesting contract at ${VESTING_ADDRESS}`
+        )
+      })
+    })
+
+    it('should throw when the contract was never read, even if an old read is accepted', async () => {
+      fromContract.mockReset().mockRejectedValue(new Error('timeout'))
+      await expect(VestingService.getVestingWithLogs(VESTING_ADDRESS, undefined, { allowStale: true })).rejects.toThrow(
+        `Unable to read the vesting contract at ${VESTING_ADDRESS}`
+      )
+    })
+
+    it.each<[string, () => Promise<unknown>, unknown]>([
+      ['several', () => VestingService.getVestings([VESTING_ADDRESS]), []],
+      ['one', () => VestingService.getVestingWithLogs(VESTING_ADDRESS).catch(() => 'failed'), 'failed'],
+    ])('should stop waiting for a contract read that hangs in a lookup of %s', async (_name, lookup, expected) => {
+      jest.useFakeTimers()
+      fromContract.mockReset().mockReturnValue(new Promise(() => undefined))
+      const answer = lookup()
+      await jest.advanceTimersByTimeAsync(CONTRACT_READS_TIMEOUT_MS)
+      expect(await answer).toEqual(expected)
+      expect(report).toHaveBeenCalledWith(
+        'Timed out reading vesting contracts',
+        expect.objectContaining({ unread: [VESTING_ADDRESS] })
+      )
+      expect(jest.getTimerCount()).toBe(0)
     })
   })
 
